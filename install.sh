@@ -345,9 +345,14 @@ else
     RX_ARGS+=" --no-sgb"
   fi
   feeds="$(ask "Feed records over UDP: HOST:PORT destinations, space-separated (none for none)" "${CUR_UDP:-none}")"
-  if [ "$feeds" != none ]; then
-    for f in $feeds; do RX_ARGS+=" -u $f"; done
-  fi
+  case "${feeds,,}" in ''|n|no|none) feeds="";; esac
+  for f in $feeds; do
+    if [[ "$f" =~ ^[^:[:space:]]+:[0-9]+$ ]]; then
+      RX_ARGS+=" -u $f"
+    else
+      warn "$f is not HOST:PORT: no feed to it"
+    fi
+  done
   [ -n "$CUR_KEEP" ] && { RX_ARGS+=" $CUR_KEEP"; ok "kept as they were (edit $CONF to change them): $CUR_KEEP"; }
   RX_ARGS="$(echo "$RX_ARGS" | sed 's/^ *//; s/  */ /g; s/ *$//')"
   STATION="$(ask "Station name for the dashboard" "$STATION")"
