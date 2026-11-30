@@ -41,6 +41,13 @@ typedef struct {
 	fgb_rep_member_t mem[FGB_REP_MAXMEM];
 } fgb_rep_t;
 
+typedef struct {
+	double t_cw, f_hz, ebn0, sync;
+	double z_known, lodds, z_pair;
+	char best_id[16];
+	const char *band;
+} fgb_subthr_t;
+
 typedef struct fgb_repeat fgb_repeat_t;
 
 fgb_repeat_t *fgb_repeat_new(double window_s, int L);
@@ -48,5 +55,8 @@ void fgb_repeat_free(fgb_repeat_t *R);
 // One band's records for one block (after relay combining). Writes up to cap results; returns
 // how many.
 int fgb_repeat_block(fgb_repeat_t *R, const fgb_rec_t *recs, int n, fgb_rep_t *out, int cap);
+// Same as fgb_repeat_block, also recording near-miss sub-threshold candidates when sub != NULL.
+int fgb_repeat_block_diag(fgb_repeat_t *R, const fgb_rec_t *recs, int n, fgb_rep_t *out, int cap,
+                          fgb_subthr_t *sub, int sub_cap, int *nsub);
 
 #endif

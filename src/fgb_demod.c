@@ -121,10 +121,76 @@ static void movavg(const double *x, int n, int w, double *y) {
 	free(ps);
 }
 
+static int cmp_dbl(const void *a, const void *b) {
+	double d = *(const double *)a - *(const double *)b;
+	return (d > 0) - (d < 0);
+}
+
+// Robust per-bit noise variance from pre-CW and post-burst quiet windows: excludes sample-gap
+// (near-zero) windows and 3-sigma outlier windows (adjacent bursts/interferers) before averaging.
+static double estimate_sig2(const cf_t *x, int n, int ncw0, int burst_end, double fs, double spb) {
+	int nz = ncw0 - (int)(0.02 * fs);
+	if (nz < 4 * spb) return -1.0;
+	int nsb = (int)((nz - spb) / spb);
+	int p0 = burst_end + (int)(0.02 * fs);
+	int npb = (n - p0 >= (int)(4 * spb)) ? (int)((n - p0 - spb) / spb) : 0;
+	int tot = nsb + npb;
+	double *vals = malloc(sizeof(double) * (size_t)tot);
+	int m = 0;
+	double vmax = 0;
+	for (int k = 0; k < nsb; k++) {
+		int a = (int)(k * spb), b = (int)(k * spb + spb / 2), e = (int)((k + 1) * spb);
+		double s = 0;
+		for (int i = a; i < b; i++) s += cimagf(x[i]);
+		for (int i = b; i < e; i++) s -= cimagf(x[i]);
+		vals[m] = s * s;
+		if (vals[m] > vmax) vmax = vals[m];
+		m++;
+	}
+	for (int k = 0; k < npb; k++) {
+		int a = p0 + (int)(k * spb), b = p0 + (int)(k * spb + spb / 2), e = p0 + (int)((k + 1) * spb);
+		double s = 0;
+		for (int i = a; i < b; i++) s += cimagf(x[i]);
+		for (int i = b; i < e; i++) s -= cimagf(x[i]);
+		vals[m] = s * s;
+		if (vals[m] > vmax) vmax = vals[m];
+		m++;
+	}
+	double *nzv = malloc(sizeof(double) * (size_t)m);
+	int mnz = 0;
+	for (int i = 0; i < m; i++) if (vals[i] > 1e-8 * vmax) nzv[mnz++] = vals[i];
+	double sig2 = 0;
+	if (mnz >= 4) {
+		qsort(nzv, (size_t)mnz, sizeof(double), cmp_dbl);
+		// chi^2_1 median is 0.4549364; E[X^2 | |X| <= 3] = 0.9733
+		double med_s2 = nzv[mnz / 2] / 0.4549364;
+		double cap = 9.0 * med_s2, sum = 0;
+		int nc = 0;
+		for (int i = 0; i < mnz; i++) if (nzv[i] <= cap) { sum += nzv[i]; nc++; }
+		sig2 = nc >= 4 ? (sum / nc) / 0.9733 : med_s2;
+	} else {
+		for (int i = 0; i < nsb; i++) sig2 += vals[i];
+		sig2 /= nsb;
+	}
+	free(vals); free(nzv);
+	return sig2;
+}
+
+// Soft Manchester waveform of nb soft weights w[k] in [-1, +1] into m[0..n)
+static void manchester_soft(const double *w, int nb, double spb, int n, float *m) {
+	for (int i = 0; i < n; i++) {
+		double t = i / spb;
+		int k = (int)t;
+		if (k > nb - 1) k = nb - 1;
+		float b = (float)w[k];
+		m[i] = (t - k) < 0.5 ? b : -b;
+	}
+}
+
 void fgb_demodulate(const cf_t *x, size_t nn, double fs, double t_cw_guess, fgb_demod_t *d) {
 	memset(d, 0, sizeof *d);
 	int n = (int)nn;
-	const double search_s = 0.08, smooth_s = 0.030;
+	const double search_s = 0.08, smooth_s = 0.060;
 	double spb = fs / FGB_BIT_RATE;
 	int i0 = (int)((t_cw_guess - search_s) * fs); if (i0 < 0) i0 = 0;
 	int i1 = (int)((t_cw_guess + FGB_CW_SECONDS + FGB_BITS / FGB_BIT_RATE + search_s) * fs); if (i1 > n) i1 = n;
@@ -165,26 +231,38 @@ void fgb_demodulate(const cf_t *x, size_t nn, double fs, double t_cw_guess, fgb_
 	const uint8_t *known = st ? KNOWN_S : KNOWN_N;
 	int nt = nd; if (n_data + nt > n) nt = n - n_data;
 
-	// decision-directed phase smoothing
+	// soft decision-directed phase smoothing (MMSE modulation stripping: cos(beta) - j sin(beta) tanh(LLR/2) m)
 	int ncw0 = n_data - (int)(FGB_CW_SECONDS * fs); if (ncw0 < 0) ncw0 = 0;
+	int last = n_data + nt - 1;
+	double sig2 = estimate_sig2(x, n, ncw0, last + 1, fs, spb);
+	if (sig2 <= 0) { free(z); return; }
 	int w = (int)(smooth_s * fs); if (w < 3) w = 3; w |= 1;
+	int c0 = ncw0 + (int)(0.01 * fs), c1 = n_data - (int)(0.01 * fs);
 	double r[FGB_BITS];
-	float *m = calloc((size_t)n, sizeof(float)), *mm = malloc(sizeof(float) * nd);
+	float *mm = malloc(sizeof(float) * nd);
 	double *cre = malloc(sizeof(double) * n), *cim = malloc(sizeof(double) * n);
 	double *sre_ = malloc(sizeof(double) * n), *sim_ = malloc(sizeof(double) * n);
-	int last = n_data + nt - 1;
+	const float c_beta = (float)cos(FGB_MOD_INDEX), s_beta = (float)sin(FGB_MOD_INDEX);
 	for (int it = 0; it < 3; it++) {
 		bit_stats(z, n, spb, n_data, pol, r);
-		uint8_t hard[FGB_BITS];
-		for (int b = 0; b < FGB_BITS; b++) hard[b] = r[b] > 0;
-		memcpy(hard, known, 24);
-		manchester(hard, FGB_BITS, spb, nd, mm);
-		memset(m, 0, sizeof(float) * n);
-		for (int i = 0; i < nt; i++) m[n_data + i] = mm[i] * pol;
+		double A_est = 0;
+		if (c1 - c0 > 10) { for (int i = c0; i < c1; i++) A_est += crealf(z[i]); A_est /= (c1 - c0); }
+		if (A_est < 0) A_est = 0;
+		double mu_est = A_est * sin(FGB_MOD_INDEX) * spb;
+		double wb[FGB_BITS];
+		for (int b = 0; b < 24; b++) wb[b] = known[b] ? 1.0 : -1.0;
+		for (int b = 24; b < FGB_BITS; b++) {
+			double llr_b = 2.0 * mu_est * r[b] / sig2;
+			if (llr_b > 12.0) llr_b = 12.0; else if (llr_b < -12.0) llr_b = -12.0;
+			wb[b] = tanh(0.5 * llr_b);
+		}
+		manchester_soft(wb, FGB_BITS, spb, nd, mm);
 		for (int i = 0; i < n; i++) {
-			if (i >= ncw0 && i <= last) {
-				double ph = -FGB_MOD_INDEX * m[i];
-				cf_t c = z[i] * ((float)cos(ph) + (float)sin(ph) * I);
+			if (i >= ncw0 && i < n_data) {
+				cre[i] = crealf(z[i]); cim[i] = cimagf(z[i]);
+			} else if (i >= n_data && i <= last) {
+				cf_t strip = c_beta - (s_beta * mm[i - n_data] * pol) * I;
+				cf_t c = z[i] * strip;
 				cre[i] = crealf(c); cim[i] = cimagf(c);
 			} else cre[i] = cim[i] = 0;
 		}
@@ -197,22 +275,9 @@ void fgb_demodulate(const cf_t *x, size_t nn, double fs, double t_cw_guess, fgb_
 		}
 	}
 	bit_stats(z, n, spb, n_data, pol, r);
-	// amplitude from the CW, noise from before it
-	int c0 = ncw0 + (int)(0.01 * fs), c1 = n_data - (int)(0.01 * fs);
+	// amplitude from the CW, robust masked noise from pre-CW + post-burst quiet windows
 	double A = 0;
 	if (c1 - c0 > 10) { for (int i = c0; i < c1; i++) A += crealf(z[i]); A /= (c1 - c0); }
-	int nz = ncw0 - (int)(0.02 * fs);
-	if (nz < 4 * spb) { free(z); free(m); free(mm); free(cre); free(cim); free(sre_); free(sim_); return; }
-	int nsb = (int)((nz - spb) / spb);
-	double sig2 = 0;
-	for (int k = 0; k < nsb; k++) {
-		int a = (int)(k * spb), b = (int)(k * spb + spb / 2), e = (int)((k + 1) * spb);
-		double s = 0;
-		for (int i = a; i < b; i++) s += cimagf(x[i]);
-		for (int i = b; i < e; i++) s -= cimagf(x[i]);
-		sig2 += s * s;
-	}
-	sig2 /= nsb;
 	double mu = A * sin(FGB_MOD_INDEX) * spb;
 	for (int b = 0; b < FGB_BITS; b++) d->llr[b] = 2 * mu * r[b] / sig2;
 	d->ebn0_db = 10 * log10(fmax(mu * mu / (2 * sig2), 1e-12));
@@ -223,7 +288,7 @@ void fgb_demodulate(const cf_t *x, size_t nn, double fs, double t_cw_guess, fgb_
 	for (int b = 0; b < 24; b++) ks += r[b] * (2 * known[b] - 1);
 	d->sync_score = ks / 24 / sqrt(sig2);
 	d->ok = 1;
-	free(z); free(m); free(mm); free(cre); free(cim); free(sre_); free(sim_);
+	free(z); free(mm); free(cre); free(cim); free(sre_); free(sim_);
 }
 
 #define D3 6

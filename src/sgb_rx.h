@@ -47,9 +47,21 @@ typedef struct {
 	const char *band;
 } sgb_rec_t;
 
+// Near-miss SGB candidate below acquisition or preamble threshold (for --diag-subthr).
+typedef struct {
+	double t, f_hz, acq_z, pre_z, ebn0;
+	const char *band;
+	const char *stage;      // "acq_near" or "pre_near"
+} sgb_subthr_t;
+
 // Searches a band-stream block for bursts starting in [t_lo, t_hi) (absolute s; y[0] at t_y0).
 // Returns the number of records written to out.
 int sgb_process_block(sgb_acq_t *a, const cf_t *y, size_t n, double f1, double mid, double t_y0,
                       double t_lo, double t_hi, double acq_thr, double prez_thr, sgb_rec_t *out, int max);
+// Same as sgb_process_block, also emitting near-miss sub-threshold peaks when sub != NULL,
+// and counting total acquisition peaks >= acq_thr in *npeaks if non-NULL.
+int sgb_process_block_diag(sgb_acq_t *a, const cf_t *y, size_t n, double f1, double mid, double t_y0,
+                           double t_lo, double t_hi, double acq_thr, double prez_thr, sgb_rec_t *out, int max,
+                           sgb_subthr_t *sub, int sub_cap, int *nsub, int *npeaks);
 
 #endif

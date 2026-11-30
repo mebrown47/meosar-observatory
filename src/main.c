@@ -155,11 +155,12 @@ static void usage(void) {
 	        "  --no-repeat      no repeat combining        --repeat-window S  how long weak bursts wait (1200)\n"
 	        "  --no-sgb         FGB only                   --sgb-threads N (4)  --sgb-span HZ (8000)\n"
 	        "  --fgb-threads N  FGB detection and demodulation threads (one per CPU, up to 4)\n"
-	        "  --sgb-thr Z (19) acquisition threshold      --sgb-prez Z (7) preamble threshold\n"
+	        "  --sgb-thr Z (20) acquisition threshold      --sgb-prez Z (7) preamble threshold\n"
 	        "  -u HOST:PORT     UDP output (repeatable)    -q  nothing on stdout\n"
 	        "  --archive DIR    also append records to DIR/meosar-YYYY-MM-DD.jsonl (UTC day)\n"
 	        "  --stats S        status records: one at start, one after a minute, then every S seconds;\n"
 	        "                   the progress line on stderr then follows them instead of every block\n"
+	        "  --diag-subthr    also emit near-miss FGB/SGB sub-threshold candidates (fgb_subthr/sgb_subthr)\n"
 	        "  --version        print the version and exit\n");
 }
 
@@ -178,10 +179,17 @@ static void jb_utc(jbuf_t *b, double start_ms, double t) {
 	jb_printf(b, ", \"utc\": \"%s.%03d+00:00\"", ts, (int)fmod(ms, 1000));
 }
 
+static double mono_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+}
+
 // Status record: what the receiver did over the last interval, so a quiet band still shows the
 // receiver is up. Counts are totals since start; the dashboard takes differences.
 static void emit_stat(const char *what, double start_ms, double t, const char *src, long long cand, long long acc,
-                      long long sgb, long long dropped, double fs, double cpu_per_s) {
+                      long long sgb, long long dropped, double fs, double cpu_per_s,
+                      double fgb_ms, double sgb_ms, double stall_ms, long long drop_windows, long long sgb_peaks) {
 	jbuf_t b = {0};
 	jb_printf(&b, "{\"kind\": \"%s\", \"t\": %.1f", what, t);
 	jb_utc(&b, start_ms, t);
@@ -189,15 +197,16 @@ static void emit_stat(const char *what, double start_ms, double t, const char *s
 	// Records' UTC counts dropped samples (builds before this marker let UTC fall behind by the
 	// samples dropped since start; the rollup corrects those from the status records).
 	if (!strcmp(what, "start")) jb_raw(&b, ", \"utc_dropfix\": true, \"version\": \"" MEOSAR_VERSION "\"");
-	jb_printf(&b, ", \"cand\": %lld, \"acc\": %lld, \"sgb\": %lld, \"dropped_s\": %.2f, \"cpu\": %.2f}",
-	          cand, acc, sgb, dropped / fs, cpu_per_s);
+	jb_printf(&b, ", \"cand\": %lld, \"acc\": %lld, \"sgb\": %lld, \"dropped_s\": %.2f, \"cpu\": %.2f"
+	          ", \"fgb_ms\": %.1f, \"sgb_ms\": %.1f, \"stall_ms\": %.1f, \"drop_windows\": %lld, \"sgb_peaks\": %lld}",
+	          cand, acc, sgb, dropped / fs, cpu_per_s, fgb_ms, sgb_ms, stall_ms, drop_windows, sgb_peaks);
 	out_emit(b.s);
 	jb_free(&b);
 }
 
 static const char *tier(int a) { return a == 2 ? "single" : a == 1 ? "weak" : ""; }
 
-static void emit(const fgb_rec_t *r, const fgb_rec_t *all, double t0_ms, int with_llr) {
+static void emit(const fgb_rec_t *r, const fgb_rec_t *all, double t0_ms, int with_llr, int had_gap) {
 	jbuf_t b = {0};
 	char hex[40] = "";
 	if (r->frame.nbits) fgb_hex(r->frame.bits, r->frame.nbits, hex);
@@ -226,6 +235,7 @@ static void emit(const fgb_rec_t *r, const fgb_rec_t *all, double t0_ms, int wit
 	jb_str(&b, r->frame.reasons);
 	jb_printf(&b, ", \"pdf2\": \"%s\"", r->frame.pdf2 == 1 ? "ok" : r->frame.pdf2 == 2 ? "doubtful" : "none");
 	jb_printf(&b, ", \"accept\": \"%s\"", tier(r->accept));
+	if (had_gap) jb_raw(&b, ", \"gap\": true");
 	jb_utc(&b, t0_ms, r->t_cw);
 	if (with_llr && !r->combined) {
 		jb_raw(&b, ", \"llr\": [");
@@ -239,7 +249,7 @@ static void emit(const fgb_rec_t *r, const fgb_rec_t *all, double t0_ms, int wit
 
 // Repeat combining results: a weak burst attributed to a known beacon (fgb_match), or a frame
 // decoded from several weak bursts of one beacon (fgb_repeat, one entry per member burst).
-static void emit_rep(const fgb_rep_t *o, double t0_ms) {
+static void emit_rep(const fgb_rep_t *o, double t0_ms, int had_gap) {
 	jbuf_t b = {0};
 	char hex[40] = "";
 	fgb_hex(o->frame.bits, o->frame.nbits, hex);
@@ -260,7 +270,32 @@ static void emit_rep(const fgb_rep_t *o, double t0_ms) {
 		}
 		jb_raw(&b, "]");
 	}
+	if (had_gap) jb_raw(&b, ", \"gap\": true");
 	jb_utc(&b, t0_ms, last->t_cw);
+	jb_raw(&b, "}");
+	out_emit(b.s);
+	jb_free(&b);
+}
+
+static void emit_fgb_subthr(const fgb_subthr_t *s, double t0_ms, int had_gap) {
+	jbuf_t b = {0};
+	jb_printf(&b, "{\"kind\": \"fgb_subthr\", \"band\": \"%s\", \"t_cw\": %.6f, \"f_hz\": %.1f, "
+	          "\"ebn0\": %.2f, \"sync\": %.2f, \"z_known\": %.2f, \"lodds\": %.1f, \"z_pair\": %.2f, \"best_id\": \"%s\"",
+	          s->band, s->t_cw, s->f_hz, s->ebn0, s->sync, s->z_known, s->lodds, s->z_pair, s->best_id);
+	if (had_gap) jb_raw(&b, ", \"gap\": true");
+	jb_utc(&b, t0_ms, s->t_cw);
+	jb_raw(&b, "}");
+	out_emit(b.s);
+	jb_free(&b);
+}
+
+static void emit_sgb_subthr(const sgb_subthr_t *s, double t0_ms, int had_gap) {
+	jbuf_t b = {0};
+	jb_printf(&b, "{\"kind\": \"sgb_subthr\", \"band\": \"%s\", \"t\": %.6f, \"f_hz\": %.1f, "
+	          "\"acq_z\": %.2f, \"pre_z\": %.2f, \"ebn0\": %.2f, \"stage\": \"%s\"",
+	          s->band, s->t, s->f_hz, s->acq_z, s->pre_z, s->ebn0, s->stage);
+	if (had_gap) jb_raw(&b, ", \"gap\": true");
+	jb_utc(&b, t0_ms, s->t);
 	jb_raw(&b, "}");
 	out_emit(b.s);
 	jb_free(&b);
@@ -319,7 +354,7 @@ static void *reader_main(void *arg) {
 	return NULL;
 }
 
-static void emit_sgb(const sgb_rec_t *r, double t0_ms) {
+static void emit_sgb(const sgb_rec_t *r, double t0_ms, int had_gap) {
 	jbuf_t b = {0};
 	char hex[64] = "";
 	if (r->ok || r->reasons[0]) sgb_hex(r->bits, hex);
@@ -333,6 +368,7 @@ static void emit_sgb(const sgb_rec_t *r, double t0_ms) {
 	else jb_raw(&b, "fail");
 	jb_printf(&b, "\", \"hex\": \"%s\", \"accept\": \"%s\", \"reasons\": ", hex, tier(r->accept));
 	jb_str(&b, r->reasons);
+	if (had_gap) jb_raw(&b, ", \"gap\": true");
 	jb_utc(&b, t0_ms, r->t);
 	jb_raw(&b, "}");
 	out_emit(b.s);
@@ -344,12 +380,12 @@ int main(int argc, char **argv) {
 	int rate_set = 0;
 	double center = 1544.5e6, rate = 2.5e6, start = 0, dur = -1, thr = 13;
 	int L = 10, combine = 1, bias = 0, quiet = 0, with_llr = 1, do_sgb = 1, sgb_threads = 4;
-	double sgb_span = 8000, sgb_thr = 19, sgb_prez = 7, stats_s = 0, repeat_win = 1200;
-	int do_repeat = 1, fgb_threads = 0;
+	double sgb_span = 8000, sgb_thr = 20, sgb_prez = 7, stats_s = 0, repeat_win = 1200;
+	int do_repeat = 1, fgb_threads = 0, diag_subthr = 0;
 	static struct option lo[] = {
 		{"start", 1, 0, 1}, {"dur", 1, 0, 2}, {"bands", 1, 0, 3}, {"thr", 1, 0, 4}, {"L", 1, 0, 5},
 		{"no-combine", 0, 0, 6}, {"no-llr", 0, 0, 7}, {"no-sgb", 0, 0, 8}, {"sgb-threads", 1, 0, 9},
-		{"sgb-span", 1, 0, 10}, {"sgb-thr", 1, 0, 11}, {"sgb-prez", 1, 0, 12}, {"archive", 1, 0, 13}, {"stats", 1, 0, 14}, {"no-repeat", 0, 0, 15}, {"repeat-window", 1, 0, 16}, {"fgb-threads", 1, 0, 17}, {"help", 0, 0, 'h'}, {"version", 0, 0, 'V'}, {0, 0, 0, 0}};
+		{"sgb-span", 1, 0, 10}, {"sgb-thr", 1, 0, 11}, {"sgb-prez", 1, 0, 12}, {"archive", 1, 0, 13}, {"stats", 1, 0, 14}, {"no-repeat", 0, 0, 15}, {"repeat-window", 1, 0, 16}, {"fgb-threads", 1, 0, 17}, {"diag-subthr", 0, 0, 18}, {"help", 0, 0, 'h'}, {"version", 0, 0, 'V'}, {0, 0, 0, 0}};
 	int o;
 	while ((o = getopt_long(argc, argv, "i:F:c:s:g:bu:qhV", lo, NULL)) != -1) {
 		switch (o) {
@@ -378,6 +414,7 @@ int main(int argc, char **argv) {
 		case 15: do_repeat = 0; break;
 		case 16: repeat_win = atof(optarg); break;
 		case 17: fgb_threads = atoi(optarg); break;
+		case 18: diag_subthr = 1; break;
 		case 'V': printf("meosar-rx %s\n", MEOSAR_VERSION); return 0;
 		default: usage(); return o == 'h' ? 0 : 1;
 		}
@@ -421,14 +458,17 @@ int main(int argc, char **argv) {
 	}
 	fprintf(stderr, "meosar-rx: %s, %.0f S/s at %.4f MHz, %d band(s), threshold %.1f dB, Chase L=%d%s%s\n",
 	        in->name, fs, fc / 1e6, nb, thr, L, combine ? ", relay combining" : "", do_sgb ? ", SGB" : "");
-	if (stats_s > 0) emit_stat("start", in->start_ms, start, in->name, 0, 0, 0, 0, fs, 0);
+	if (stats_s > 0) emit_stat("start", in->start_ms, start, in->name, 0, 0, 0, 0, fs, 0, 0, 0, 0, 0, 0);
 	double next_stat = start + fmin(60, stats_s);   // the first after a minute, so a fresh start shows soon
 	fgb_repeat_t *rpt = do_repeat ? fgb_repeat_new(repeat_win, L) : NULL;
 	fgb_rep_t *reps = malloc(sizeof(fgb_rep_t) * 256);
+	fgb_subthr_t *fgb_subs = diag_subthr ? malloc(sizeof(fgb_subthr_t) * 512) : NULL;
 	long long n_rep = 0;
 	sgb_acq_t *acq = do_sgb ? sgb_acq_new(f1, sgb_span, sgb_threads) : NULL;
 	sgb_rec_t *srecs = malloc(sizeof(sgb_rec_t) * 256);
-	long long n_sgb = 0;
+	sgb_subthr_t *sgb_subs = diag_subthr ? malloc(sizeof(sgb_subthr_t) * 256) : NULL;
+	long long n_sgb = 0, n_sgb_peaks = 0, drop_windows = 0, prev_dropped = 0;
+	double tot_fgb_ms = 0, tot_sgb_ms = 0, tot_stall_ms = 0;
 
 	// Reader thread: pulls the input continuously and channelises it into the band streams, so a
 	// live SDR is never left waiting while a block is being processed. It stays at most AHEAD_S of
@@ -462,6 +502,7 @@ int main(int argc, char **argv) {
 	clock_gettime(CLOCK_MONOTONIC, &w0);
 	while (!stop && t_block < t_end - 1.0) {
 		long long need_end = (long long)((t_block + blk + POST - start) * f1);   // band index (rel. to start)
+		double t_wait0 = mono_ms();
 		pthread_mutex_lock(&R.mu);
 		while (!R.eof && !stop && nb > 0 && bands[0].base + (long long)bands[0].len < need_end)
 			pthread_cond_wait(&R.cv, &R.mu);
@@ -482,11 +523,15 @@ int main(int argc, char **argv) {
 		}
 		long long dropped = input_dropped;
 		pthread_mutex_unlock(&R.mu);
+		tot_stall_ms += mono_ms() - t_wait0;
+		int had_gap = dropped > prev_dropped;
+		if (had_gap) { drop_windows++; prev_dropped = dropped; }
 		if (t_stop <= t_block) break;
 
 		// Detection, one job per band; then every candidate of this block demodulated, one job each.
 		// Both in parallel (the pool); the records are then taken in band and candidate order, so
 		// the output is the same as one thread's.
+		double t_fgb0 = mono_ms();
 		double t_y0s[3];
 		for (int bi = 0; bi < nb; bi++) t_y0s[bi] = start + (double)base[bi] / f1;
 		W.loc = loc; W.len = len; W.t_y0 = t_y0s;
@@ -522,22 +567,36 @@ int main(int argc, char **argv) {
 			n_cand += nrec - first;
 			if (combine) nrec = first + fgb_combine_relays(recs + first, nrec - first, cap - first, L);
 			for (int k = first; k < nrec; k++) {
-				emit(&recs[k], recs + first, in->start_ms, with_llr);
+				emit(&recs[k], recs + first, in->start_ms, with_llr, had_gap);
 				n_acc += recs[k].accept > 0;
 			}
 			if (rpt) {
-				int nr = fgb_repeat_block(rpt, recs + first, nrec - first, reps, 256);
-				for (int k = 0; k < nr; k++) emit_rep(&reps[k], in->start_ms);
+				int nsub_f = 0;
+				int nr = fgb_repeat_block_diag(rpt, recs + first, nrec - first, reps, 256,
+				                               fgb_subs, diag_subthr ? 512 : 0, diag_subthr ? &nsub_f : NULL);
+				for (int k = 0; k < nr; k++) emit_rep(&reps[k], in->start_ms, had_gap);
+				for (int k = 0; k < nsub_f; k++) emit_fgb_subthr(&fgb_subs[k], in->start_ms, had_gap);
 				n_rep += nr;
 			}
+			tot_fgb_ms += mono_ms() - t_fgb0;
 			if (acq) {
-				int ns = sgb_process_block(acq, loc[bi], len[bi], f1, b->mid, t_y0, t_block, t_stop, sgb_thr, sgb_prez, srecs, 256);
+				double t_sgb0 = mono_ms();
+				int nsub_s = 0, npk = 0;
+				int ns = sgb_process_block_diag(acq, loc[bi], len[bi], f1, b->mid, t_y0, t_block, t_stop, sgb_thr, sgb_prez,
+				                                srecs, 256, sgb_subs, diag_subthr ? 256 : 0, diag_subthr ? &nsub_s : NULL, &npk);
+				tot_sgb_ms += mono_ms() - t_sgb0;
+				n_sgb_peaks += npk;
 				for (int k = 0; k < ns; k++) {
 					srecs[k].band = b->name;
-					emit_sgb(&srecs[k], in->start_ms);
+					emit_sgb(&srecs[k], in->start_ms, had_gap);
 					n_sgb += srecs[k].accept > 0;
 				}
+				for (int k = 0; k < nsub_s; k++) {
+					sgb_subs[k].band = b->name;
+					emit_sgb_subthr(&sgb_subs[k], in->start_ms, had_gap);
+				}
 			}
+			t_fgb0 = mono_ms();
 		}
 		// advance and trim what no later block needs
 		t_block = t_stop;
@@ -563,13 +622,15 @@ int main(int argc, char **argv) {
 		double cpu = (double)(clock() - tic) / CLOCKS_PER_SEC;
 		int report = stats_s <= 0 || t_block >= next_stat || eof;
 		if (stats_s > 0 && report) {
-			emit_stat("stat", in->start_ms, t_block, NULL, n_cand, n_acc, n_sgb, dropped, fs, cpu / fmax(t_block - start, 1e-9));
+			emit_stat("stat", in->start_ms, t_block, NULL, n_cand, n_acc, n_sgb, dropped, fs, cpu / fmax(t_block - start, 1e-9),
+			          tot_fgb_ms, tot_sgb_ms, tot_stall_ms, drop_windows, n_sgb_peaks);
 			next_stat += stats_s * ceil((t_block - next_stat + 1e-9) / stats_s);
 		}
-		if (report) fprintf(stderr, "[%7.1f s] FGB candidates %lld accepted %lld, repeats %lld, SGB accepted %lld  cpu %.2f core-s/s, wall %.2fx real time, buffered %.1f s%s",
-		        t_block, n_cand, n_acc, n_rep, n_sgb, cpu / fmax(t_block - start, 1e-9), (t_block - start) / fmax(wall, 1e-9),
+		if (report) fprintf(stderr, "[%7.1f s] FGB candidates %lld accepted %lld, repeats %lld, SGB accepted %lld (peaks %lld)  fgb %.0fms sgb %.0fms stall %.0fms  cpu %.2f core-s/s, wall %.2fx real time, buffered %.1f s%s",
+		        t_block, n_cand, n_acc, n_rep, n_sgb, n_sgb_peaks, tot_fgb_ms, tot_sgb_ms, tot_stall_ms,
+		        cpu / fmax(t_block - start, 1e-9), (t_block - start) / fmax(wall, 1e-9),
 		        (double)ahead / f1, dropped ? "" : "\n");
-		if (report && dropped) fprintf(stderr, "  DROPPED %lld samples (%.2f s)\n", dropped, dropped / fs);
+		if (report && dropped) fprintf(stderr, "  DROPPED %lld samples (%.2f s, %lld windows)\n", dropped, dropped / fs, drop_windows);
 		if (eof) break;
 	}
 	stop = 1;

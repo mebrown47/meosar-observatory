@@ -14,7 +14,7 @@
 #define MDFT 32
 #define ACQ_DEC 2
 #define TN 4096          // tile FFT length
-#define KTILE 2          // lags kept per tile and bin for the coherent stage
+#define KTILE 8          // lags kept per tile and bin for the coherent stage (matches full-coherent sensitivity)
 #define BIN_STEP 10      // coarse frequency bin = 10 tile-FFT bins (152.6 Hz at 62.5 kS/s)
 
 struct sgb_acq {
@@ -101,6 +101,23 @@ typedef struct {
 	binbest_t *res;          // merged per bin
 } job_t;
 
+static float kth_f(float *a, int n, int k) {
+	int lo = 0, hi = n - 1;
+	while (lo < hi) {
+		float p = a[(lo + hi) / 2];
+		int i = lo, j = hi;
+		while (i <= j) {
+			while (a[i] < p) i++;
+			while (a[j] > p) j--;
+			if (i <= j) { float t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+		}
+		if (k <= j) hi = j;
+		else if (k >= i) lo = i;
+		else return a[k];
+	}
+	return a[k];
+}
+
 static void *worker(void *arg) {
 	job_t *J = arg;
 	sgb_acq_t *a = J->a;
@@ -108,6 +125,7 @@ static void *worker(void *arg) {
 	fftwf_complex *X = fftwf_malloc(sizeof(fftwf_complex) * (size_t)NSEG * TN);
 	fftwf_complex *in = fftwf_malloc(sizeof(fftwf_complex) * TN), *z = fftwf_malloc(sizeof(fftwf_complex) * TN);
 	float *Zt = malloc(sizeof(float) * 2 * (size_t)NSEG * T), *Nc = malloc(sizeof(float) * T);
+	float *Nsub = malloc(sizeof(float) * (size_t)(T / 4 + 4));
 	binbest_t *loc = calloc((size_t)nb, sizeof(binbest_t));
 	double complex tw[MDFT][NSEG];
 	for (int m = 0; m < MDFT; m++)
@@ -162,10 +180,28 @@ static void *worker(void *arg) {
 				}
 				if (bi >= 0) pick[np++] = bi;
 			}
+			// Masked baseline: exclude sample-gap (near-zero) lags and elevated burst/RFI lags
+			// (> 2x tile median of non-zero Nc; chi^2_50 keeps >99.99% of clean noise lags).
+			int ns = 0;
+			float nmax = 0;
+			for (int l = 0; l < nt; l += 4) if (Nc[l] > nmax) nmax = Nc[l];
+			float zcut = 0.05f * nmax;
+			for (int l = 0; l < nt; l += 4) if (Nc[l] > zcut) Nsub[ns++] = Nc[l];
 			double sum = 0;
-			for (int l = 0; l < nt; l++) sum += Nc[l];
+			long cnt = 0;
+			if (ns >= 16) {
+				float med = kth_f(Nsub, ns, ns / 2);
+				float lo_c = 0.05f * med, hi_c = 2.0f * med;
+				for (int l = 0; l < nt; l++)
+					if (Nc[l] > lo_c && Nc[l] <= hi_c) { sum += Nc[l]; cnt++; }
+			}
+			if (cnt < 16) {
+				sum = 0;
+				for (int l = 0; l < nt; l++) sum += Nc[l];
+				cnt = nt;
+			}
 			loc[b].sum += sum;
-			loc[b].cnt += nt;
+			loc[b].cnt += cnt;
 			for (int q = 0; q < np; q++) {
 				int l = pick[q];
 				for (int m = 0; m < MDFT; m++) {
@@ -190,7 +226,7 @@ static void *worker(void *arg) {
 		if (loc[b].p > J->res[b].p) { J->res[b].p = loc[b].p; J->res[b].lag = loc[b].lag; J->res[b].f = loc[b].f; }
 	}
 	pthread_mutex_unlock(&J->mu);
-	fftwf_free(X); fftwf_free(in); fftwf_free(z); free(Zt); free(Nc); free(loc);
+	fftwf_free(X); fftwf_free(in); fftwf_free(z); free(Zt); free(Nc); free(Nsub); free(loc);
 	return NULL;
 }
 
@@ -378,10 +414,25 @@ void sgb_demodulate(const cf_t *x, size_t n, double fs, double t0g, double fg, i
 	d->fdot = bfd;
 	double re[SGB_BITS_PER_CH], im[SGB_BITS_PER_CH], sre[SGB_BITS_PER_CH], sim[SGB_BITS_PER_CH];
 	for (int it = 0; it < 3; it++) {
+		double s2e = 0, mue = 0;
+		int nme = 2 * (SGB_BITS_PER_CH - SGB_PRE_BITS);
+		for (int k = SGB_PRE_BITS; k < SGB_BITS_PER_CH; k++) {
+			double complex rot = cexp(-I * phase[k]);
+			double complex ai = zi[k] * rot, aq = zq[k] * rot;
+			s2e += cimag(ai) * cimag(ai) + cimag(aq) * cimag(aq);
+			mue += fabs(creal(ai)) + fabs(creal(aq));
+		}
+		s2e = fmax(s2e / nme, 1e-12);
+		mue /= nme;
 		for (int k = 0; k < SGB_BITS_PER_CH; k++) {
 			double complex rot = cexp(-I * phase[k]);
-			double si = k < SGB_PRE_BITS ? 1 : (creal(zi[k] * rot) >= 0 ? 1 : -1);
-			double sq = k < SGB_PRE_BITS ? 1 : (creal(zq[k] * rot) >= 0 ? 1 : -1);
+			double si = 1.0, sq = 1.0;
+			if (k >= SGB_PRE_BITS) {
+				double li = fmax(-6.0, fmin(6.0, mue * creal(zi[k] * rot) / s2e));
+				double lq = fmax(-6.0, fmin(6.0, mue * creal(zq[k] * rot) / s2e));
+				si = tanh(li);
+				sq = tanh(lq);
+			}
 			double complex res = (zi[k] * si + zq[k] * sq) * cexp(-I * (phi0 + theta[k]));
 			re[k] = creal(res); im[k] = cimag(res);
 		}
@@ -422,10 +473,14 @@ static int frame_checks(const uint8_t *bits, char *why, size_t wl) {
 	return 1;
 }
 
-int sgb_process_block(sgb_acq_t *a, const cf_t *y, size_t n, double f1, double mid, double t_y0,
-                      double t_lo, double t_hi, double acq_thr, double prez_thr, sgb_rec_t *out, int max) {
+int sgb_process_block_diag(sgb_acq_t *a, const cf_t *y, size_t n, double f1, double mid, double t_y0,
+                           double t_lo, double t_hi, double acq_thr, double prez_thr, sgb_rec_t *out, int max,
+                           sgb_subthr_t *sub, int sub_cap, int *nsub, int *npeaks) {
+	if (nsub) *nsub = 0;
+	if (npeaks) *npeaks = 0;
 	int nout = 0;
 	double span = sgb_acq_span(a);
+	double sub_acq_thr = 0.75 * acq_thr;
 	for (double ts = t_lo; ts < t_hi; ts += span) {
 		double tmax = fmin(span, t_hi - ts);
 		long i0 = lround((ts - t_y0) * f1);
@@ -437,9 +492,30 @@ int sgb_process_block(sgb_acq_t *a, const cf_t *y, size_t n, double f1, double m
 		sgb_demod_t dm[12];
 		int nk = 0;
 		for (int p = 0; p < np && nk < 12; p++) {
-			if (pk[p].z < acq_thr) continue;
+			if (pk[p].z < acq_thr) {
+				if (sub && nsub && *nsub < sub_cap && pk[p].z >= sub_acq_thr) {
+					double tabs = ts + pk[p].t;
+					if (tabs >= t_lo && tabs < t_hi) {
+						sgb_subthr_t *s = &sub[(*nsub)++];
+						s->t = tabs; s->f_hz = mid + pk[p].f; s->acq_z = pk[p].z;
+						s->pre_z = 0; s->ebn0 = -99.0; s->band = NULL; s->stage = "acq_near";
+					}
+				}
+				continue;
+			}
+			if (npeaks) (*npeaks)++;
 			sgb_demodulate(y + i0, need, f1, pk[p].t, pk[p].f, SGB_NORMAL, &dm[nk]);
-			if (!dm[nk].ok || dm[nk].pre_z < prez_thr) continue;
+			if (!dm[nk].ok || dm[nk].pre_z < prez_thr) {
+				if (sub && nsub && *nsub < sub_cap && dm[nk].ok) {
+					double tabs = ts + dm[nk].t0;
+					if (tabs >= t_lo && tabs < t_hi) {
+						sgb_subthr_t *s = &sub[(*nsub)++];
+						s->t = tabs; s->f_hz = mid + dm[nk].f_hz; s->acq_z = pk[p].z;
+						s->pre_z = dm[nk].pre_z; s->ebn0 = dm[nk].ebn0_db; s->band = NULL; s->stage = "pre_near";
+					}
+				}
+				continue;
+			}
 			// same relay found twice (neighbouring bins)
 			int dup = 0;
 			for (int q = 0; q < nk; q++)
@@ -485,4 +561,9 @@ int sgb_process_block(sgb_acq_t *a, const cf_t *y, size_t n, double f1, double m
 		}
 	}
 	return nout;
+}
+
+int sgb_process_block(sgb_acq_t *a, const cf_t *y, size_t n, double f1, double mid, double t_y0,
+                      double t_lo, double t_hi, double acq_thr, double prez_thr, sgb_rec_t *out, int max) {
+	return sgb_process_block_diag(a, y, n, f1, mid, t_y0, t_lo, t_hi, acq_thr, prez_thr, out, max, NULL, 0, NULL, NULL);
 }

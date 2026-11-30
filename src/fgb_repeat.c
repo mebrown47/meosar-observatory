@@ -14,6 +14,8 @@
 #define LODDS_MIN 6.9          // ln 1000: a match, or a cluster decode, against every other known codeword
 #define LLR_CLIP 6.0            // per bit, in log-likelihood ratios: on strict decodes, bits with |LLR|
                                 // 6-9 are wrong 0.3% of the time (worth ~5.8, not 6-9)
+#define CONF_EXC7_MAX 26.0      // max excess LLR cancellation on the 7 most-conflicted BCH-1 bits
+#define CONF_RAT7_MAX 0.34      // ...and their fraction of mean per-bit support (BCH-1 d_min = 7)
 #define SAME_BURST_S 1.5        // closer than this: the same transmission
 #define MAX_KNOWN 2048
 #define MAX_WEAK 1024
@@ -207,6 +209,70 @@ static int try_cluster(fgb_repeat_t *R, const unit_t *u, fgb_rep_t *out) {
 			if (z >= Z_MEMBER && lodds_vs_known(R, l, s) >= 0) idx[nk++] = idx[k];
 		}
 		if (nk == ni) {
+			// Homogeneity check: weak bursts from different unseen sibling beacons (7-12 bits apart)
+			// link via pair_z and can majority-vote into a phantom codeword. On differing bits,
+			// opposing clipped LLRs cancel: mn[i] = min(pos[i], neg[i]). If excess cancellation on
+			// the 7 most-conflicted bits (BCH-1 d_min = 7) exceeds both absolute and relative
+			// bounds, prune the single most-conflicting pool member and retry (or reject if u itself
+			// is the outlier).
+			double pos[SEGN] = {0}, neg[SEGN] = {0}, mn[SEGN], mean_mx = 0;
+			for (int i = 0; i < SEGN; i++) {
+				double v = fmax(-LLR_CLIP, fmin(LLR_CLIP, u->llr[SEG0 + i]));
+				if (v > 0) pos[i] += v; else neg[i] -= v;
+			}
+			for (int k = 0; k < ni; k++) {
+				const double *l = R->pool[idx[k]].llr;
+				for (int i = 0; i < SEGN; i++) {
+					double v = fmax(-LLR_CLIP, fmin(LLR_CLIP, l[SEG0 + i]));
+					if (v > 0) pos[i] += v; else neg[i] -= v;
+				}
+			}
+			double all_sum = 0;
+			for (int i = 0; i < SEGN; i++) {
+				mn[i] = fmin(pos[i], neg[i]);
+				all_sum += mn[i];
+				mean_mx += fmax(pos[i], neg[i]);
+			}
+			mean_mx /= SEGN;
+			int top7[7];
+			char used7[SEGN] = {0};
+			double top7_sum = 0;
+			for (int t = 0; t < 7; t++) {
+				int bi = -1;
+				for (int i = 0; i < SEGN; i++)
+					if (!used7[i] && (bi < 0 || mn[i] > mn[bi])) bi = i;
+				top7[t] = bi;
+				used7[bi] = 1;
+				top7_sum += mn[bi];
+			}
+			double rest_mean = (all_sum - top7_sum) / (SEGN - 7);
+			double exc7 = top7_sum - 7.0 * rest_mean;
+			double rat7 = mean_mx > 0 ? top7_sum / (7.0 * mean_mx) : 0;
+			if (exc7 > CONF_EXC7_MAX && rat7 > CONF_RAT7_MAX) {
+				double u_dis = 0, w_dis = -1;
+				int worst = -1;
+				for (int t = 0; t < 7; t++) {
+					int i = top7[t];
+					double v = fmax(-LLR_CLIP, fmin(LLR_CLIP, u->llr[SEG0 + i])) * s[i];
+					if (v < 0) u_dis -= v;
+				}
+				for (int k = 0; k < ni; k++) {
+					double d = 0;
+					const double *l = R->pool[idx[k]].llr;
+					for (int t = 0; t < 7; t++) {
+						int i = top7[t];
+						double v = fmax(-LLR_CLIP, fmin(LLR_CLIP, l[SEG0 + i])) * s[i];
+						if (v < 0) d -= v;
+					}
+					if (d > w_dis) { w_dis = d; worst = k; }
+				}
+				if (ni < 2 || u_dis > w_dis || worst < 0) return 0;
+				for (int k = worst; k < ni - 1; k++) idx[k] = idx[k + 1];
+				ni--;
+				strong = 0;
+				for (int k = 0; k < ni; k++) strong |= pair_z(u, &R->pool[idx[k]]) >= Z_PAIR;
+				continue;
+			}
 			// The cluster as a whole must favour the decoded codeword over every other known
 			// beacon's by odds of 1000:1: a family's bursts summed together decode to one
 			// sibling or another.
@@ -243,7 +309,9 @@ static int try_cluster(fgb_repeat_t *R, const unit_t *u, fgb_rep_t *out) {
 	return 1;
 }
 
-int fgb_repeat_block(fgb_repeat_t *R, const fgb_rec_t *recs, int n, fgb_rep_t *out, int cap) {
+int fgb_repeat_block_diag(fgb_repeat_t *R, const fgb_rec_t *recs, int n, fgb_rep_t *out, int cap,
+                          fgb_subthr_t *sub, int sub_cap, int *nsub) {
+	if (nsub) *nsub = 0;
 	// Which records are relays summed into a combined record (those are covered by it).
 	char *inside = calloc((size_t)n + 1, 1);
 	for (int i = 0; i < n; i++)
@@ -271,14 +339,15 @@ int fgb_repeat_block(fgb_repeat_t *R, const fgb_rec_t *recs, int n, fgb_rep_t *o
 		// 1. a known beacon? The best correlation, if it is clearly likelier than every other known
 		// beacon (two beacons with consecutive serials correlate with each other's bursts almost
 		// as well; z2 records the runner-up's correlation).
-		int best = -1;
+		int best = -1, best_raw = -1;
 		double bz = -1e9, z2 = -1e9, lo = 0;
 		for (int k = 0; k < R->nk; k++) {
 			double z = zscore(r->llr, R->known[k].s);
 			if (z > bz) { z2 = bz; bz = z; best = k; }
 			else if (z > z2) z2 = z;
 		}
-		if (best >= 0 && bz >= Z_KNOWN) lo = lodds_vs_known(R, r->llr, R->known[best].s);
+		best_raw = best;
+		if (best >= 0 && bz >= 4.0) lo = lodds_vs_known(R, r->llr, R->known[best].s);
 		// Too weak, or ambiguous between similar codewords: not attributed; it may still cluster.
 		if (bz < Z_KNOWN || lo < LODDS_MIN) best = -1;
 		if (best >= 0) {
@@ -291,17 +360,38 @@ int fgb_repeat_block(fgb_repeat_t *R, const fgb_rec_t *recs, int n, fgb_rep_t *o
 			continue;
 		}
 		// 2. with earlier unmatched bursts?
-		if (r->sync < 0.8) continue;   // not burst-like enough to keep
-		unit_t u;
-		unit_from(r, &u);
-		if (try_cluster(R, &u, &out[nout])) {
-			known_add(R, &out[nout].frame, r->t_cw);
-			nout++;
-			continue;
+		double max_pz = 0;
+		if (r->sync >= 0.8) {
+			unit_t u;
+			unit_from(r, &u);
+			if (sub && nsub) {
+				for (int p = 0; p < R->np; p++) {
+					if (fabs(R->pool[p].t_cw - u.t_cw) <= SAME_BURST_S) continue;
+					double pz = pair_z(&u, &R->pool[p]);
+					if (pz > max_pz) max_pz = pz;
+				}
+			}
+			if (try_cluster(R, &u, &out[nout])) {
+				known_add(R, &out[nout].frame, r->t_cw);
+				nout++;
+				continue;
+			}
+			if (R->np == MAX_POOL) memmove(R->pool, R->pool + 1, sizeof(unit_t) * (--R->np));
+			R->pool[R->np++] = u;
 		}
-		if (R->np == MAX_POOL) memmove(R->pool, R->pool + 1, sizeof(unit_t) * (--R->np));
-		R->pool[R->np++] = u;
+		if (sub && nsub && *nsub < sub_cap && (bz >= 4.0 || max_pz >= 3.5)) {
+			fgb_subthr_t *s = &sub[(*nsub)++];
+			memset(s, 0, sizeof *s);
+			s->t_cw = r->t_cw; s->f_hz = r->f_hz; s->ebn0 = r->ebn0; s->sync = r->sync;
+			s->z_known = bz > -1e8 ? bz : 0; s->lodds = fmin(lo, 999); s->z_pair = max_pz;
+			s->band = r->band;
+			if (best_raw >= 0) memcpy(s->best_id, R->known[best_raw].id, 16);
+		}
 	}
 	free(inside); free(decoded);
 	return nout;
+}
+
+int fgb_repeat_block(fgb_repeat_t *R, const fgb_rec_t *recs, int n, fgb_rep_t *out, int cap) {
+	return fgb_repeat_block_diag(R, recs, n, out, cap, NULL, 0, NULL);
 }

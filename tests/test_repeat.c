@@ -110,7 +110,44 @@ int main(void) {
 		if (wrong > right / 100) fails++;
 	}
 
-	// 4. Noise: no decodes, no matches.
+	// 4. Unseen sibling family (three unknown beacons 7-10 bits from a common non-transmitting
+	//    ancestor, interleaved at -1 dB): majority-vote must not invent the phantom ancestor,
+	//    while the real siblings still decode cleanly.
+	{
+		uint8_t base[FGB_BITS], sib[3][FGB_BITS];
+		fgb_build("CE2E00020000014800000000000000", base);
+		const char *shex[3] = {
+			"CE2E00020400014800000000000000",
+			"CE2E00020800014800000000000000",
+			"CE2E00021000014800000000000000",
+		};
+		for (int s = 0; s < 3; s++) fgb_build(shex[s], sib[s]);
+		int phantom = 0, real_ok = 0;
+		for (int trial = 0; trial < 20; trial++) {
+			fgb_repeat_t *R = fgb_repeat_new(1200, 10);
+			fgb_rec_t r;
+			int seen[3] = {0};
+			for (int i = 0; i < 6; i++)
+				for (int s = 0; s < 3; s++) {
+					burst(sib[s], -1.0, 50.0 * i + 12.0 * s, &r);
+					r.accept = 0;
+					int n = fgb_repeat_block(R, &r, 1, out, 16);
+					for (int j = 0; j < n; j++) {
+						if (out[j].kind != 2) continue;
+						int match_any = 0;
+						for (int k = 0; k < 3; k++)
+							if (!memcmp(out[j].frame.bits + 24, sib[k] + 24, 82)) { seen[k] = 1; match_any = 1; }
+						if (!match_any) phantom++;
+					}
+				}
+			for (int k = 0; k < 3; k++) real_ok += seen[k];
+			fgb_repeat_free(R);
+		}
+		printf("unseen 3-sibling family at -1 dB: %d/60 real siblings decoded, %d phantom codewords\n", real_ok, phantom);
+		if (phantom > 1 || real_ok < 45) fails++;
+	}
+
+	// 5. Noise: no decodes, no matches.
 	{
 		fgb_repeat_t *R = fgb_repeat_new(1200, 10);
 		fgb_rec_t r;

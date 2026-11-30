@@ -72,13 +72,39 @@ int fgb_detect(const cf_t *y, size_t n, double f1, double mid, double lo, double
 			P[(size_t)fr * nb + b] = RE(outf, k) * RE(outf, k) + IM(outf, k) * IM(outf, k);
 		}
 	}
-	// per-bin noise mean from the median over frames
+	// Quarantine sample-gap / near-zero frames (frame power < 10% of median frame power)
+	// so dropouts cannot pull per-bin noise floors downward and trigger false alarms.
+	float *fpow = malloc(sizeof(float) * nfr), *ftmp = malloc(sizeof(float) * nfr);
+	char *good_fr = malloc((size_t)nfr);
+	int ngood = 0;
+	for (int fr = 0; fr < nfr; fr++) {
+		double s = 0;
+		for (int b = 0; b < nb; b++) s += P[(size_t)fr * nb + b];
+		fpow[fr] = (float)(s / nb);
+		ftmp[fr] = fpow[fr];
+	}
+	float med_fr = kth(ftmp, nfr, nfr / 2);
+	for (int fr = 0; fr < nfr; fr++) {
+		good_fr[fr] = fpow[fr] > 0.1f * med_fr;
+		ngood += good_fr[fr];
+	}
+	if (ngood < 8) { memset(good_fr, 1, (size_t)nfr); ngood = nfr; }
+	// Two-pass per-bin noise mean from masked median: pass 1 estimates rough noise floor,
+	// pass 2 excludes burst/RFI frames (> 6x mean, +7.8 dB) and divides by the exact median of
+	// an Exp(1) distribution truncated at 6 (-ln(1 - 0.5*(1 - exp(-6))) = 0.688172).
+	const float TRUNC6_MED = 0.68817218f;
 	float *noise = malloc(sizeof(float) * nb), *col = malloc(sizeof(float) * nfr);
 	for (int b = 0; b < nb; b++) {
-		for (int fr = 0; fr < nfr; fr++) col[fr] = P[(size_t)fr * nb + b];
-		float med = kth(col, nfr, nfr / 2);
-		noise[b] = med / (float)M_LN2;
+		int m = 0;
+		for (int fr = 0; fr < nfr; fr++) if (good_fr[fr]) col[m++] = P[(size_t)fr * nb + b];
+		float n1 = kth(col, m, m / 2) / (float)M_LN2;
+		int m2 = 0;
+		float cap = 6.0f * n1;
+		for (int fr = 0; fr < nfr; fr++)
+			if (good_fr[fr] && P[(size_t)fr * nb + b] <= cap) col[m2++] = P[(size_t)fr * nb + b];
+		noise[b] = m2 >= 8 ? kth(col, m2, m2 / 2) / TRUNC6_MED : n1;
 	}
+	free(fpow); free(ftmp); free(good_fr);
 	float thr = (float)pow(10, thr_db / 10);
 	int nc = 0, cap = 4096;
 	cand_t *c = malloc(sizeof(cand_t) * cap);
