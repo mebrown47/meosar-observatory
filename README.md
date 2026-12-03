@@ -206,3 +206,29 @@ Results from recordings can be added at any time:
 python3 /opt/meosar-rx/observatory/rollup.py --archive /var/lib/meosar-rx/archive \
     --db /var/lib/meosar-rx/observatory.db results/*.jsonl
 ```
+
+## Simultaneous LEOSAR Reception (Single SDR)
+
+Because Cospas-Sarsat's 1544.5 MHz LEOSAR 2400 bps PDS downlink sits right in the middle of the
+1544.0–1545.0 MHz MEOSAR band, `meosar-rx` can run a concurrent LEOSAR decoder on a dedicated
+low-CPU (~6%) worker thread fed from the same Airspy, HackRF, RTL-SDR, or SpyServer stream:
+
+```bash
+meosar-rx -i airspy -c 1544.5e6 -s 2.5e6 -g 18 -b \
+    --archive /var/lib/meosar-rx/archive \
+    --leosar-archive /var/lib/leosar-rx/archive
+```
+
+The LEOSAR worker writes standard daily `leosar-YYYY-MM-DD.jsonl` records without mixing anything
+into the MEOSAR archive or delaying MEOSAR processing. When enabled during `./install.sh` (or
+`./install.sh --reconfigure`), the single-port Observatory automatically adds:
+
+- a dedicated **`/leosar`** tab (passes, C/N0 & Doppler S-curves, upcoming pass predictions, and single-satellite LEOLUT Doppler fixes),
+- merged **MEOSAR + LEOSAR** global beacons and live polar satellites on the single **`/globe`** (with `MEOSAR` / `LEOSAR` filter chips), and
+- a **`MEOSAR (RHCP)` / `LEOSAR (LHCP)`** toggle on **`/coverage`**.
+
+When centered on `1544.5 MHz`, acquisition automatically applies a 400 Hz DC notch (or you can
+offset-tune to `-c 1544.25e6`, which keeps both MEOSAR bands and LEOSAR inside a 2.5 MS/s passband
+with zero DC notch). Note that LEOSAR downlinks are LHCP while MEOSAR is RHCP, so an RHCP antenna
+takes a ~10–15 dB cross-pol penalty on low-elevation LEOSAR passes while still decoding mid- and
+high-elevation passes cleanly.

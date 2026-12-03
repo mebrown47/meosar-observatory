@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MEOSAR Coverage</title>
+<title>SARSAT Coverage</title>
 <style>
   /* The observatory's dark station style; the sky plot as on iridium-observatory's Coverage page */
   :root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2b333d;--fg:#e6edf3;--dim:#8b98a5;
@@ -56,8 +56,8 @@
 </head>
 <body>
 <header>
-  <h1>MEOSAR Observatory<span id="station"></span></h1>
-  <nav class="pages"><a href="./">Tables</a><a href="globe">Globe</a><a href="coverage" class="on">Coverage</a></nav>
+  <h1>SARSAT Observatory<span id="station"></span></h1>
+  <nav class="pages"><a href="./" id="nav-meosar">Tables</a><a href="leosar" id="nav-leosar" style="display:none">LEOSAR</a><a href="globe">Globe</a><a href="coverage" class="on">Coverage</a></nav>
   <span class="sub">where in the sky this station hears the SAR satellites</span>
   <span class="right">
     <label>Window <select id="hours">
@@ -69,9 +69,11 @@
 </header>
 <main>
   <div class="controls">
+    <div class="seg" id="sys" role="group" aria-label="System" style="display:none">
+      <button data-s="meosar" class="on">MEOSAR (RHCP)</button><button data-s="leosar">LEOSAR (LHCP)</button></div>
     <div class="seg" id="mode" role="group" aria-label="Colour by">
       <button data-m="rate" class="on">Hear rate</button><button data-m="eb">Eb/N0</button><button data-m="n">Copies heard</button></div>
-    <div class="seg"><button id="tracks" aria-pressed="true" title="The SAR satellites up now, and their tracks from an hour ago to three hours ahead">Satellites now</button></div>
+    <div class="seg"><button id="tracks" aria-pressed="true" title="The SAR satellites up now, and their tracks">Satellites / tracks</button></div>
   </div>
   <div class="wrap">
     <div class="panel"><div id="sky"></div>
@@ -100,13 +102,34 @@
 </main>
 <script>
 const STATION = "__STATION__";
+const HAS_LEOSAR = "__HAS_LEOSAR__" === "1";
 const NS = "http://www.w3.org/2000/svg", $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-let MODE = "rate", D = null, showTracks = true;
+let SYS = "meosar", MODE = "rate", D = null, showTracks = true;
+if (HAS_LEOSAR) {
+  $("nav-leosar").style.display = ""; $("nav-meosar").textContent = "MEOSAR";
+  $("sys").style.display = "";
+  try { const s = localStorage.getItem("meosar.cov.sys"); if (s === "leosar" || s === "meosar") SYS = s; } catch (e) {}
+}
 try { const h = localStorage.getItem("meosar.hours"); if (h !== null && [...$("hours").options].some(o => o.value === h)) $("hours").value = h; } catch (e) {}
 try { showTracks = localStorage.getItem("meosar.cov.tracks") !== "0"; } catch (e) {}
 $("tracks").setAttribute("aria-pressed", String(showTracks));
-if (STATION) { $("station").textContent = " · " + STATION; document.title = "MEOSAR Coverage · " + STATION; }
+if (STATION) { $("station").textContent = " · " + STATION; document.title = "SARSAT Coverage · " + STATION; }
+function syncModeButtons() {
+  if (SYS === "leosar") {
+    if (!["cn0", "pds", "sec"].includes(MODE)) MODE = "cn0";
+    $("mode").innerHTML = `<button data-m="cn0"${MODE==="cn0"?' class="on"':""}>C/N0 (dB-Hz)</button>` +
+      `<button data-m="pds"${MODE==="pds"?' class="on"':""}>PDS lock %</button>` +
+      `<button data-m="sec"${MODE==="sec"?' class="on"':""}>Locked sec</button>`;
+  } else {
+    if (!["rate", "eb", "n"].includes(MODE)) MODE = "rate";
+    $("mode").innerHTML = `<button data-m="rate"${MODE==="rate"?' class="on"':""}>Hear rate</button>` +
+      `<button data-m="eb"${MODE==="eb"?' class="on"':""}>Eb/N0</button>` +
+      `<button data-m="n"${MODE==="n"?' class="on"':""}>Copies heard</button>`;
+  }
+  [...$("sys").children].forEach(x => x.classList.toggle("on", x.dataset.s === SYS));
+}
+syncModeButtons();
 
 const VIR = [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]];
 function vir(t) { t = Math.max(0, Math.min(1, t)); const x = t * 4, i = Math.min(3, Math.floor(x)), f = x - i, a = VIR[i], b = VIR[i + 1];
@@ -216,20 +239,104 @@ function side() {
       `<td class="r dim">${x.exp ? `${fmt(x.heard)} / ${fmt(x.exp)}` : ""}</td><td class="r">${x.eb == null ? "—" : x.eb.toFixed(1) + " dB"}</td></tr>`).join("") + "</table>";
 }
 
+function drawLeo() {
+  const d = D, host = $("sky");
+  host.innerHTML = "";
+  const svg = el("svg", {viewBox: `0 0 ${S} ${S}`, role: "img", "aria-label": "LEOSAR sky coverage plot"});
+  host.appendChild(svg);
+  svg.appendChild(el("circle", {cx: C, cy: C, r: R, fill: "var(--bg)", stroke: "var(--line)"}));
+  let lo = 25, hi = 55, vfn = c => c.cn0, lab = v => v.toFixed(0) + " dB-Hz";
+  if (MODE === "cn0") {
+    const xs = d.cells.filter(c => c.cn0 != null).map(c => c.cn0);
+    lo = xs.length ? Math.max(20, Math.floor(Math.min(...xs))) : 25;
+    hi = xs.length ? Math.max(lo + 5, Math.ceil(Math.max(...xs))) : 55;
+  } else if (MODE === "pds") {
+    lo = 0; hi = 1; vfn = c => c.pds_rate; lab = pct;
+  } else {
+    const xs = d.cells.filter(c => c.n > 0).map(c => Math.log10(c.n));
+    lo = 0; hi = xs.length ? Math.max(1, Math.max(...xs)) : 2;
+    vfn = c => c.n > 0 ? Math.log10(c.n) : null; lab = v => fmt(Math.round(10 ** v)) + " s";
+  }
+  for (const c of d.cells) {
+    const az0 = c.az * d.az_step, e0 = c.el * d.el_step, v = vfn(c);
+    const p = el("path", {d: sector(az0, az0 + d.az_step, e0, Math.min(90, e0 + d.el_step)),
+      fill: v == null ? "var(--grid)" : vir((v - lo) / (hi - lo)), stroke: "var(--bg)", "stroke-width": 0.6});
+    p.appendChild(el("title", null, `azimuth ${az0}–${az0 + d.az_step}°, elevation ${e0}–${e0 + d.el_step}°\n` +
+      `locked ${c.n} s · PDS ${pct(c.pds_rate)}` + (c.cn0 != null ? `\nmean C/N0 ${c.cn0} dB-Hz (peak ${c.cn0_max})` : "") +
+      `\n${c.sats} satellite${c.sats === 1 ? "" : "s"}`));
+    svg.appendChild(p);
+  }
+  [0, 30, 60].forEach(e => { svg.appendChild(el("circle", {cx: C, cy: C, r: R * (90 - e) / 90, fill: "none", stroke: "var(--dim)", "stroke-opacity": 0.35, "stroke-dasharray": e ? "2 4" : null}));
+    if (e) svg.appendChild(el("text", {x: C + 4, y: C - R * (90 - e) / 90 - 4, class: "ax"}, e + "°")); });
+  for (let a = 0; a < 360; a += 30) { const p = pt(a, 0); svg.appendChild(el("line", {x1: C, y1: C, x2: p[0], y2: p[1], stroke: "var(--dim)", "stroke-opacity": 0.2})); }
+  [["N", 0], ["E", 90], ["S", 180], ["W", 270]].forEach(([n, a]) => { const p = pt(a, -7);
+    svg.appendChild(el("text", {x: p[0], y: p[1] + 4, "text-anchor": "middle", class: "ax", "font-weight": 600}, n)); });
+  let seg = []; const segs = [];
+  (d.horizon || []).forEach((h, i) => { if (h == null) { if (seg.length) segs.push(seg); seg = []; return; } seg.push(pt(i * d.az_step + d.az_step / 2, h)); });
+  if (seg.length) segs.push(seg);
+  for (const s of segs) if (s.length > 1) svg.appendChild(el("polyline", {points: s.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "),
+    fill: "none", stroke: "var(--warn)", "stroke-width": 2, "stroke-dasharray": "6 4"}));
+  if (showTracks) {
+    for (const tr of (d.tracks || [])) {
+      const pts = tr.pts.map(p => pt(p[0], p[1]));
+      if (pts.length > 1) svg.appendChild(el("polyline", {points: pts.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "),
+        fill: "none", stroke: "#38bdf8", "stroke-width": 1.3, "stroke-opacity": 0.65}));
+    }
+    for (const x of (d.sats || [])) if (x.now && x.now.el >= 0) {
+      const p = pt(x.now.az, x.now.el), g = el("g", null);
+      g.appendChild(el("rect", {x: p[0] - 4.5, y: p[1] - 4.5, width: 9, height: 9, fill: "#38bdf8", stroke: "#0e1116"}));
+      const left = p[0] > C + R * 0.45;
+      g.appendChild(el("text", {x: p[0] + (left ? -8 : 8), y: p[1] + 4, class: "sl", "text-anchor": left ? "end" : "start"}, x.sat.split(" ")[0]));
+      svg.appendChild(g);
+    }
+  }
+  $("bar").style.background = "linear-gradient(90deg," + [0, .25, .5, .75, 1].map(vir).join(",") + ")";
+  $("lo").textContent = lab(lo);
+  $("hi").textContent = lab(hi);
+}
+
+function sideLeo() {
+  const d = D, sats = d.sats || [];
+  const totPass = sats.reduce((a, x) => a + (x.passes || 0), 0);
+  const totSec = sats.reduce((a, x) => a + (x.sec || 0), 0);
+  const totMsgs = sats.reduce((a, x) => a + (x.msgs || 0), 0);
+  const peakCn0 = Math.max(0, ...sats.map(x => x.max_cn0 || 0));
+  $("cards").innerHTML =
+    card("LEOSAR passes", totPass, `${totMsgs} PDS msgs`) +
+    card("Sky cells", d.cells.length, "10° Az × 5° El") +
+    card("Locked time", fmt(totSec) + " s", "1544.5 MHz carrier") +
+    card("Peak C/N0", peakCn0 ? peakCn0.toFixed(1) + " dB-Hz" : "—", "");
+  $("sathint").textContent = "active LEOSAR polar fleet (1544.5 MHz LHCP)";
+  if (!sats.length) { $("sats").innerHTML = `<p class="dim">No LEOSAR passes recorded in window yet.</p>`; return; }
+  $("sats").innerHTML = `<table><tr><th>Satellite</th><th>SARP</th><th>Now</th><th class="r">Passes</th><th class="r">Locked</th><th class="r">Peak C/N0</th><th class="r">Msgs</th></tr>` +
+    sats.map(x => `<tr><td class="mono">${esc(x.sat)}</td><td>${esc(x.sarp)}</td>` +
+      `<td>${!x.now ? "—" : x.now.el >= 0 ? `<span class="dot ok"></span>${x.now.el.toFixed(0)}° el · ${Math.round(x.now.az)}° az` : `<span class="dim">below horizon</span>`}</td>` +
+      `<td class="r">${x.passes}</td><td class="r dim">${x.sec} s</td>` +
+      `<td class="r">${x.max_cn0 != null ? x.max_cn0.toFixed(1) + " dB-Hz" : "—"}</td><td class="r">${x.msgs}</td></tr>`).join("") + "</table>";
+}
+
 async function load() {
+  const url = SYS === "leosar" ? "api/leosar/coverage?hours=" : "api/coverage?hours=";
   try {
-    D = await (await fetch("api/coverage?hours=" + $("hours").value, {cache: "no-store"})).json();
+    D = await (await fetch(url + $("hours").value, {cache: "no-store"})).json();
   } catch (e) { $("status").textContent = "cannot reach the station"; return; }
   if (D.error || D.empty) { $("sky").innerHTML = `<div class="empty">No data yet: waiting for the receiver and the rollup.</div>`; $("status").textContent = ""; return; }
+  if (SYS === "leosar") {
+    drawLeo(); sideLeo();
+    $("status").textContent = D.cells.length ? `updated ${new Date().toISOString().slice(11, 16)} UTC` : "no LEOSAR passes in window yet";
+    return;
+  }
   if (!D.station) { $("sky").innerHTML = `<div class="empty">No station position is set, so there is no sky to draw. Run ./install.sh --reconfigure and enter the station's LAT,LON.</div>`; $("status").textContent = ""; return; }
   draw(); side();
   if (!D.tles) $("status").textContent = "no satellite orbit data (TLEs) yet";
   else $("status").textContent = D.cells.length ? `updated ${new Date().toISOString().slice(11, 16)} UTC` : "no coverage counted yet: it comes with satellite-matched bursts";
 }
+$("sys").onclick = e => { const b = e.target.closest("button"); if (!b) return; SYS = b.dataset.s;
+  try { localStorage.setItem("meosar.cov.sys", SYS); } catch (e) {} syncModeButtons(); load(); };
 $("mode").onclick = e => { const b = e.target.closest("button"); if (!b) return; MODE = b.dataset.m;
-  [...b.parentNode.children].forEach(x => x.classList.toggle("on", x === b)); if (D && D.cells) draw(); };
+  [...b.parentNode.children].forEach(x => x.classList.toggle("on", x === b)); if (D && D.cells) (SYS === "leosar" ? drawLeo : draw)(); };
 $("tracks").onclick = () => { showTracks = !showTracks; $("tracks").setAttribute("aria-pressed", String(showTracks));
-  try { localStorage.setItem("meosar.cov.tracks", showTracks ? "1" : "0"); } catch (e) {} if (D && D.cells) draw(); };
+  try { localStorage.setItem("meosar.cov.tracks", showTracks ? "1" : "0"); } catch (e) {} if (D && D.cells) (SYS === "leosar" ? drawLeo : draw)(); };
 $("hours").onchange = () => { try { localStorage.setItem("meosar.hours", $("hours").value); } catch (e) {} load(); };
 load();
 setInterval(load, 60000);

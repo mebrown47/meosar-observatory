@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MEOSAR Observatory</title>
+<title>SARSAT Observatory</title>
 <style>
   /* Same dark station style as the iridium, vdl2 and inmarsat observatories */
   :root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2b333d;--fg:#e6edf3;--dim:#8b98a5;
@@ -74,8 +74,8 @@
 </head>
 <body>
 <header>
-  <h1>MEOSAR Observatory<span id="station"></span></h1>
-  <nav class="pages"><a href="./" class="on">Tables</a><a href="globe">Globe</a><a href="coverage">Coverage</a></nav>
+  <h1>SARSAT Observatory<span id="station"></span></h1>
+  <nav class="pages"><a href="./" class="on" id="nav-meosar">Tables</a><a href="leosar" id="nav-leosar" style="display:none">LEOSAR</a><a href="globe">Globe</a><a href="coverage">Coverage</a></nav>
   <span class="sub">Cospas-Sarsat 406 MHz beacons relayed by Galileo (1544.1 MHz) and GLONASS-K (1544.9 MHz) SAR transponders</span>
   <span class="right">
     <label>Window <select id="hours">
@@ -115,6 +115,8 @@
 </footer>
 <script>
 const STATION = "__STATION__";
+const HAS_LEOSAR = "__HAS_LEOSAR__" === "1";
+if (HAS_LEOSAR) { document.getElementById("nav-leosar").style.display = ""; document.getElementById("nav-meosar").textContent = "MEOSAR"; }
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const iso = t => new Date(t * 1000).toISOString();
@@ -142,7 +144,7 @@ const posOrEst = b => b.lat != null ? pos(b) : estPos(b.est);
 const country = b => `${esc(b.country_name || "")} <span class="dim">${b.country ?? ""}</span>`;
 let S = null, sel = null, typeOn = new Set(), sortK = "last", sortDir = -1, open = new Set(), allAlerts = false;
 try { const h = localStorage.getItem("meosar.hours"); if (h !== null) $("hours").value = h; } catch (e) {}
-if (STATION) { $("station").textContent = " · " + STATION; document.title = "MEOSAR · " + STATION; }
+if (STATION) { $("station").textContent = " · " + STATION; document.title = "SARSAT · " + STATION; }
 
 function tiles() {
   const T = S.totals, ty = T.types, C = T.classes || {};

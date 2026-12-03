@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SARSAT Observatory · LEOSAR</title>
+<style>
+  :root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2b333d;--fg:#e6edf3;--dim:#8b98a5;
+    --accent:#4aa8ff;--ok:#3fb950;--warn:#d29922;--bad:#f85149;--pb:#c297ff;--rt:#3fb950}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:12px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
+  header h1{font-size:18px;margin:0;font-weight:650}
+  nav.pages{display:flex;gap:4px}
+  nav.pages a{color:var(--dim);text-decoration:none;padding:4px 10px;border-radius:6px;font-size:13px}
+  nav.pages a.on{color:var(--fg);background:var(--panel2)} nav.pages a:hover{color:var(--fg)}
+  header .right{margin-left:auto;display:flex;gap:10px;align-items:center;color:var(--dim);font-size:12px}
+  select{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:4px 8px;color:var(--fg)}
+  main{max-width:1360px;margin:0 auto;padding:16px 20px 40px;display:flex;flex-direction:column;gap:18px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:12px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .card .k{font-size:11.5px;text-transform:uppercase;letter-spacing:.6px;color:var(--dim)}
+  .card .v{font-size:24px;font-weight:650;margin-top:4px;font-variant-numeric:tabular-nums}
+  .card .s{font-size:12px;color:var(--dim);margin-top:2px}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  section h2{margin:0 0 10px;font-size:15px;display:flex;align-items:center;gap:10px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+  th{color:var(--dim);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.4px}
+  tr.click{cursor:pointer} tr.click:hover{background:#1c2633}
+  .mono{font:12px ui-monospace,SFMono-Regular,Menlo,monospace}
+  .badge{display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:600}
+  .b-rt{background:#153622;color:#7ee787} .b-pb{background:#281e3b;color:#d2b4ff}
+  .b-geo{background:#14273b;color:#79c0ff} .b-orb{background:#332811;color:#f0c674}
+  .chart-wrap{margin-top:10px;background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:10px}
+  .grid2{display:grid;grid-template-columns:1.2fr 1fr;gap:16px}
+  @media(max-width:960px){.grid2{grid-template-columns:1fr}}
+  #modal{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;align-items:center;justify-content:center;z-index:20}
+  #modal .box{background:var(--panel);border:1px solid var(--line);border-radius:12px;max-width:860px;width:92%;max-height:85vh;overflow:auto;padding:16px 18px}
+  #modal pre{background:#0b0f14;padding:10px;border-radius:8px;overflow:auto;font-size:12px;color:#c9d1d9}
+  button.btn{background:var(--panel2);border:1px solid var(--line);color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer}
+</style>
+</head>
+<body>
+<header>
+  <h1>SARSAT Observatory<span id="station"></span></h1>
+  <nav class="pages"><a href="./">MEOSAR</a><a href="leosar" class="on">LEOSAR</a><a href="globe">Globe</a><a href="coverage">Coverage</a></nav>
+  <span class="right">
+    <label>Window <select id="hours">
+      <option value="1">1 hour</option><option value="6">6 hours</option><option value="24" selected>24 hours</option>
+      <option value="72">3 days</option><option value="168">7 days</option><option value="720">30 days</option><option value="0">everything</option>
+    </select></label>
+    <span id="status">loading…</span>
+  </span>
+</header>
+<main>
+  <div class="cards" id="cards"></div>
+
+  <div class="grid2">
+    <section>
+      <h2>Captured LEOSAR Passes <span style="font-size:12px;color:var(--dim);font-weight:400">(click for C/N0 &amp; Doppler curve)</span></h2>
+      <div style="overflow:auto">
+        <table><thead><tr><th>Start (UTC)</th><th>Satellite</th><th>Max El</th><th>Peak C/N0</th><th>Peak Eb/N0</th><th>Msgs (RT/PB)</th><th>Beacons</th></tr></thead>
+        <tbody id="passes"></tbody></table>
+      </div>
+      <div id="passChart" class="chart-wrap" style="display:none"></div>
+    </section>
+
+    <section>
+      <h2>LEOSAR Fleet &amp; Upcoming Passes</h2>
+      <table><thead><tr><th>Satellite</th><th>SARP</th><th>Subpoint</th><th>El / Az</th></tr></thead>
+      <tbody id="sats"></tbody></table>
+      <h2 style="margin-top:14px">Next Passes (&ge;5&deg;)</h2>
+      <table><thead><tr><th>AOS (UTC)</th><th>Satellite</th><th>Max El</th><th>Dur</th></tr></thead>
+      <tbody id="nextp"></tbody></table>
+    </section>
+  </div>
+
+  <section>
+    <h2>Decoded 406 MHz Beacons (Global Memory Dumps + Local Real-Time)</h2>
+    <div style="overflow:auto">
+      <table><thead><tr>
+        <th>Beacon ID</th><th>Mode</th><th>Type / Country</th><th>Bursts</th>
+        <th>Encoded GPS</th><th>LEO Doppler Fix</th><th>Pe / S/N0</th><th>Sat</th><th>Last Rx (UTC)</th>
+      </tr></thead><tbody id="beacons"></tbody></table>
+    </div>
+  </section>
+</main>
+
+<div id="modal" onclick="if(event.target===this)this.style.display='none'">
+  <div class="box" id="modalBox"></div>
+</div>
+
+<script>
+const STATION = "__STATION__";
+const $ = id => document.getElementById(id);
+const fmtT = t => t ? new Date(t * 1000).toISOString().replace('T',' ').slice(0,19) + 'Z' : '—';
+const fmtPos = (la, lo) => (la != null && lo != null) ? `${la.toFixed(3)}, ${lo.toFixed(3)}` : '—';
+try { const h = localStorage.getItem('meosar.hours'); if (h !== null && [...$('hours').options].some(o => o.value === h)) $('hours').value = h; } catch (e) {}
+if (STATION) { $('station').textContent = ' · ' + STATION; document.title = 'SARSAT LEOSAR · ' + STATION; }
+
+async function load() {
+  const h = $('hours').value;
+  const d = await (await fetch(`api/leosar/overview?hours=${h}`, {cache: 'no-store'})).json();
+  if (d.empty || d.error) {
+    $('status').textContent = 'waiting for LEOSAR data…';
+    $('cards').innerHTML = '';
+    $('passes').innerHTML = '<tr><td colspan="7" style="color:var(--dim)">Waiting for LEOSAR rollup / first pass.</td></tr>';
+    $('beacons').innerHTML = '<tr><td colspan="9" style="color:var(--dim)">No decoded PDS beacons yet.</td></tr>';
+    return;
+  }
+  if (!STATION && d.station) $('station').textContent = ` · ${d.station}`;
+  $('status').textContent = d.newest ? `updated ${fmtT(d.newest)}` : 'no data yet';
+
+  const s = d.summary;
+  $('cards').innerHTML = [
+    ['Passes', s.passes, '1544.5 MHz locked'],
+    ['Unique Beacons', s.beacons, `${s.with_gps} with GPS`],
+    ['PDS Messages', s.msgs_total, `RT ${s.msgs_rt} / Global PB ${s.msgs_pb}`],
+    ['Doppler Fixes', s.geolocs, 'Single-sat LEOLUT curve'],
+  ].map(([k,v,sub]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`).join('');
+
+  $('passes').innerHTML = d.passes.length ? d.passes.map(p => `
+    <tr class="click" onclick="showPass(${p.id})">
+      <td class="mono">${fmtT(p.t_start)}</td>
+      <td><b>${p.sat}</b> <span style="color:var(--dim)">${p.sarp}</span></td>
+      <td>${p.max_el != null ? p.max_el + '°' : '—'}</td>
+      <td>${p.max_cn0 != null ? p.max_cn0 + ' dB-Hz' : '—'}</td>
+      <td>${p.max_ebn0 != null ? p.max_ebn0 + ' dB' : '—'}</td>
+      <td>${p.msgs_ok} <span style="color:var(--dim)">(${p.msgs_rt}/${p.msgs_pb})</span></td>
+      <td>${p.uniq_beacons}</td>
+    </tr>`).join('') : '<tr><td colspan="7" style="color:var(--dim)">No passes recorded in window.</td></tr>';
+
+  $('sats').innerHTML = d.sats_now.map(x => `<tr>
+    <td><b>${x.sat}</b></td><td class="mono">${x.sarp}</td>
+    <td class="mono">${x.lat.toFixed(1)}, ${x.lon.toFixed(1)} (${x.alt} km)</td>
+    <td class="mono">${x.el != null ? x.el + '° / ' + x.az + '°' : '—'}</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--dim)">No TLEs loaded.</td></tr>';
+
+  $('nextp').innerHTML = d.next_passes.slice(0, 8).map(p => `<tr>
+    <td class="mono">${fmtT(p.aos)}</td><td><b>${p.sat}</b></td>
+    <td>${p.max_el}°</td><td>${Math.floor(p.dur_s/60)}m${String(p.dur_s%60).padStart(2,'0')}s</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--dim)">Set --where LAT,LON for pass predictions.</td></tr>';
+
+  $('beacons').innerHTML = d.beacons.length ? d.beacons.map(b => {
+    const badges = [
+      b.rt ? `<span class="badge b-rt">RT</span>` : '',
+      b.pb ? `<span class="badge b-pb">PB</span>` : '',
+      b.orbitography ? `<span class="badge b-orb">ORB</span>` : '',
+    ].join(' ');
+    const g = b.geoloc;
+    const gtxt = g ? `${fmtPos(g.lat, g.lon)} <span class="badge b-geo">${g.quality}${g.truth_km != null ? ' ' + g.truth_km + 'km' : ''}</span>` : '—';
+    return `<tr class="click" onclick="showBeacon('${b.bid}')">
+      <td class="mono"><b>${b.bid}</b></td>
+      <td>${badges}</td>
+      <td>${b.btype}${b.country_name ? ' · ' + b.country_name : (b.country ? ' · MID ' + b.country : '')}</td>
+      <td>${b.bursts}</td>
+      <td class="mono">${fmtPos(b.lat, b.lon)}</td>
+      <td class="mono">${gtxt}</td>
+      <td class="mono">${b.pe_dbm != null ? b.pe_dbm + ' dBm' : '—'}${b.sno_dbhz != null ? ' / ' + b.sno_dbhz : ''}</td>
+      <td>${b.sat}</td>
+      <td class="mono">${fmtT(b.last_rx)}</td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="9" style="color:var(--dim)">No decoded PDS beacons in window.</td></tr>';
+
+  if (d.passes.length && $('passChart').style.display === 'none') showPass(d.passes[0].id);
+}
+
+async function showPass(id) {
+  const p = await (await fetch(`api/leosar/pass?id=${id}`)).json();
+  if (!p || !p.curve || !p.curve.length) return;
+  const c = p.curve;
+  const W = 680, H = 180, pad = 34;
+  const t0 = c[0].t, t1 = Math.max(t0 + 1, c[c.length - 1].t);
+  const sx = t => pad + (t - t0) / (t1 - t0) * (W - 2 * pad);
+  const cn0s = c.filter(x => x.cn0 != null);
+  const syC = v => H - pad - (Math.max(20, Math.min(70, v)) - 20) / 50 * (H - 2 * pad);
+  const syD = v => H - pad - (Math.max(-40000, Math.min(40000, v)) + 40000) / 80000 * (H - 2 * pad);
+  const polyC = cn0s.map(x => `${sx(x.t).toFixed(1)},${syC(x.cn0).toFixed(1)}`).join(' ');
+  const polyD = c.filter(x => x.doppler_hz != null).map(x => `${sx(x.t).toFixed(1)},${syD(x.doppler_hz).toFixed(1)}`).join(' ');
+  $('passChart').style.display = 'block';
+  $('passChart').innerHTML = `
+    <div style="font-size:12px;color:var(--dim);margin-bottom:4px">
+      <b style="color:var(--fg)">${p.sat}</b> · ${fmtT(p.t_start)} · Peak C/N0 ${p.max_cn0 != null ? p.max_cn0.toFixed(1) : '—'} dB-Hz ·
+      <span style="color:#4aa8ff">■ C/N0 (20–70 dB-Hz)</span> &nbsp; <span style="color:#3fb950">■ Doppler (±40 kHz)</span>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">
+      <line x1="${pad}" y1="${H/2}" x2="${W-pad}" y2="${H/2}" stroke="#2b333d" stroke-dasharray="3,3"/>
+      <polyline fill="none" stroke="#4aa8ff" stroke-width="2" points="${polyC}"/>
+      <polyline fill="none" stroke="#3fb950" stroke-width="1.6" stroke-dasharray="4,2" points="${polyD}"/>
+      <text x="4" y="${pad}" fill="#4aa8ff" font-size="10">70</text>
+      <text x="4" y="${H-pad}" fill="#4aa8ff" font-size="10">20</text>
+      <text x="${W-pad+3}" y="${pad}" fill="#3fb950" font-size="10">+40k</text>
+      <text x="${W-pad+3}" y="${H-pad}" fill="#3fb950" font-size="10">-40k</text>
+    </svg>`;
+}
+
+async function showBeacon(bid) {
+  const b = await (await fetch(`api/leosar/beacon?id=${encodeURIComponent(bid)}`)).json();
+  if (!b || b.error) return;
+  const f = b.frame || {};
+  $('modalBox').innerHTML = `
+    <div style="display:flex;align-items:center;gap:10px">
+      <h2 style="margin:0" class="mono">${b.bid}</h2>
+      <span style="color:var(--dim)">${f.btype || ''} · ${f.country_name || ''}</span>
+      <button class="btn" style="margin-left:auto" onclick="$('modal').style.display='none'">Close</button>
+    </div>
+    <p class="mono" style="color:var(--dim);font-size:12px">Hex: ${b.hex}</p>
+    ${f.fields && f.fields.length ? `<pre>${f.fields.join('\n')}</pre>` : ''}
+    ${b.geolocs && b.geolocs.length ? `<h3>Single-Sat LEO Doppler Geolocation</h3><table><thead><tr><th>Quality</th><th>Primary Fix</th><th>Mirror Fix</th><th>f_tx (Hz)</th><th>RMS</th><th>Truth Err</th></tr></thead><tbody>` +
+      b.geolocs.map(g => `<tr><td>${g.quality}</td><td class="mono">${g.lat}, ${g.lon}</td><td class="mono">${fmtPos(g.mirror_lat, g.mirror_lon)}</td><td class="mono">${g.f_tx_hz}</td><td>${g.rms_hz} Hz (${g.n_bursts})</td><td>${g.truth_km != null ? g.truth_km + ' km' : '—'}</td></tr>`).join('') + `</tbody></table>` : ''}
+    <h3>PDS Bursts (${b.bursts.length})</h3>
+    <table><thead><tr><th>Burst UTC</th><th>Mode</th><th>f_406 (Hz)</th><th>Pe (dBm)</th><th>S/N0</th><th>BCH1/2</th><th>Sat</th></tr></thead><tbody>` +
+    b.bursts.slice(0, 40).map(x => `<tr>
+      <td class="mono">${fmtT(x.t_burst || x.t_rx)}</td>
+      <td>${x.realtime ? '<span class="badge b-rt">RT</span>' : '<span class="badge b-pb">PB</span>'}</td>
+      <td class="mono">${x.f_406_hz != null ? x.f_406_hz.toFixed(2) : '—'}</td>
+      <td class="mono">${x.pe_dbm != null ? x.pe_dbm.toFixed(1) : '—'}</td>
+      <td class="mono">${x.sno_dbhz != null ? x.sno_dbhz.toFixed(1) : '—'}</td>
+      <td class="mono">${x.bch1_flips}/${x.bch2_flips}</td>
+      <td>${x.sat || ''}</td></tr>`).join('') + `</tbody></table>`;
+  $('modal').style.display = 'flex';
+}
+
+$('hours').addEventListener('change', () => { try { localStorage.setItem('meosar.hours', $('hours').value); } catch (e) {} load(); });
+load().then(() => {
+  const want = new URLSearchParams(location.search).get('beacon');
+  if (want) showBeacon(want);
+});
+setInterval(load, 15000);
+</script>
+</body>
+</html>

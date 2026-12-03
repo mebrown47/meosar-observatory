@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MEOSAR Globe</title>
+<title>SARSAT Globe</title>
 <style>
   /* The observatory's dark station style; the globe as in rtl-sdr-workbench's globe page */
   :root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2b333d;--fg:#e6edf3;--dim:#8b98a5;
@@ -74,8 +74,8 @@
 <body>
 <div class="app">
   <header>
-    <h1>MEOSAR Observatory<span id="station"></span></h1>
-    <nav class="pages"><a href="./">Tables</a><a href="globe" class="on">Globe</a><a href="coverage">Coverage</a></nav>
+    <h1>SARSAT Observatory<span id="station"></span></h1>
+    <nav class="pages"><a href="./" id="nav-meosar">Tables</a><a href="leosar" id="nav-leosar" style="display:none">LEOSAR</a><a href="globe" class="on">Globe</a><a href="coverage">Coverage</a></nav>
     <span class="right">
       <label>Window <select id="hours">
         <option value="1">1 hour</option><option value="6">6 hours</option><option value="24" selected>24 hours</option>
@@ -88,6 +88,7 @@
     <aside class="side" aria-label="Beacons">
       <div class="tools">
         <div class="counts" id="counts"></div>
+        <div class="chips" id="sources" aria-label="Sources" style="display:none"></div>
         <div class="chips" id="types" aria-label="Beacon types"></div>
         <div class="chips">
           <button type="button" class="chip" data-opt="quiet" aria-pressed="true" title="Self-tests and the system's own beacons, as small dim dots">Self-tests &amp; system</button>
@@ -126,6 +127,8 @@
 import {Globe} from './static/globe.js';
 
 const STATION = "__STATION__";
+const HAS_LEOSAR = "__HAS_LEOSAR__" === "1";
+if (HAS_LEOSAR) { document.getElementById("nav-leosar").style.display = ""; document.getElementById("nav-meosar").textContent = "MEOSAR"; }
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const ts = t => t ? new Date(t * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC" : "—";
@@ -179,17 +182,19 @@ const dimmed = hex => { const n = parseInt(hex.slice(1), 16), m = (v, w) => Math
 const listOpen = new Set(["alert", "brief"]);
 
 let D = null, selected = null, fitted = false;
-const opts = {quiet: true, nopos: false, tracks: true, labels: true, sats: true}, typeOff = new Set();
+const opts = {quiet: true, nopos: false, tracks: true, labels: true, sats: true}, typeOff = new Set(), srcOff = new Set();
 // Test transmitters (many IDs each, often a placeholder position) start hidden; the test chip shows them.
 typeOff.add("test");
 try {
   Object.assign(opts, JSON.parse(localStorage.getItem("meosar.globe.opts") || "{}"));
   const off = localStorage.getItem("meosar.globe.off");
   if (off !== null) { typeOff.clear(); JSON.parse(off).forEach(t => typeOff.add(t)); }
+  const soff = localStorage.getItem("meosar.globe.srcoff");
+  if (soff !== null) { srcOff.clear(); JSON.parse(soff).forEach(s => srcOff.add(s)); }
 } catch (e) {}
 try { const h = localStorage.getItem("meosar.hours"); if (h !== null) $("hours").value = h; } catch (e) {}
-const save = () => { try { localStorage.setItem("meosar.globe.opts", JSON.stringify(opts)); localStorage.setItem("meosar.globe.off", JSON.stringify([...typeOff])); } catch (e) {} };
-if (STATION) { $("station").textContent = " · " + STATION; document.title = "MEOSAR Globe · " + STATION; }
+const save = () => { try { localStorage.setItem("meosar.globe.opts", JSON.stringify(opts)); localStorage.setItem("meosar.globe.off", JSON.stringify([...typeOff])); localStorage.setItem("meosar.globe.srcoff", JSON.stringify([...srcOff])); } catch (e) {} };
+if (STATION) { $("station").textContent = " · " + STATION; document.title = "SARSAT Globe · " + STATION; }
 
 let globe;
 try { globe = new Globe($("globe"), {onPick: it => select(it?.id ?? null, false), onView: () => labels()}); }
@@ -212,11 +217,14 @@ $("q").oninput = () => list();
 $("hours").onchange = () => { try { localStorage.setItem("meosar.hours", $("hours").value); } catch (e) {} fitted = false; load(); };
 addEventListener("keydown", e => { if (e.key === "Escape") select(null); });
 
-const typeOn = b => !typeOff.has(b.btype || "other") && (opts.quiet || !quiet(b));
+const srcOn = b => !D?.has_leosar || !b.src || !b.src.length || b.src.some(s => !srcOff.has(s));
+const typeOn = b => srcOn(b) && !typeOff.has(b.btype || "other") && (opts.quiet || !quiet(b));
 // Satellites that relay bursts, where they are now (sub-satellite points), and the ones in view.
 const satList = () => (D && D.satellites && D.satellites.sats) || [];
-const satsUp = () => opts.sats ? satList().filter(x => x.now && x.now.el >= 5) : [];
-const SAT_COLOR = "#7ee787", RELAY_COLOR = "#ffd08a";
+const satsUp = () => (opts.sats && !srcOff.has("meosar")) ? satList().filter(x => x.now && x.now.el >= 5) : [];
+const leoSats = () => (D && D.leosar_sats) || [];
+const leoSatsShown = () => (opts.sats && D?.has_leosar && !srcOff.has("leosar")) ? leoSats() : [];
+const SAT_COLOR = "#7ee787", LEO_SAT_COLOR = "#38bdf8", RELAY_COLOR = "#ffd08a";
 const mapped = () => D.items.filter(b => b.lat != null && typeOn(b));
 function fitShown() {
   const pts = mapped().map(b => ({lat: b.lat, lon: b.lon}));
@@ -244,22 +252,34 @@ async function load() {
 
 function draw() {
   if (!D) return;
+  if (D.has_leosar) {
+    const nMeo = D.items.filter(b => !b.src || b.src.includes("meosar")).length;
+    const nLeo = D.items.filter(b => b.src && b.src.includes("leosar")).length;
+    $("sources").style.display = "";
+    $("sources").innerHTML = [["meosar", "MEOSAR", nMeo, SAT_COLOR], ["leosar", "LEOSAR", nLeo, LEO_SAT_COLOR]].map(([k, lbl, c, col]) =>
+      `<button type="button" class="chip" data-s="${k}" aria-pressed="${!srcOff.has(k)}"><i style="background:${col}"></i>${lbl} ${c}</button>`).join("");
+    $("sources").querySelectorAll(".chip").forEach(c => c.onclick = () => { const k = c.dataset.s; srcOff.has(k) ? srcOff.delete(k) : srcOff.add(k); save(); draw(); });
+  } else {
+    $("sources").style.display = "none";
+  }
   // Type chips with counts.
   const n = {};
-  for (const b of D.items) n[b.btype || "other"] = (n[b.btype || "other"] || 0) + 1;
+  for (const b of D.items) if (srcOn(b)) n[b.btype || "other"] = (n[b.btype || "other"] || 0) + 1;
   $("types").innerHTML = Object.entries(n).sort((a, b) => b[1] - a[1]).map(([t, c]) =>
     `<button type="button" class="chip" data-t="${esc(t)}" aria-pressed="${!typeOff.has(t)}"><i style="background:${COLORS[t] || COLORS.other}"></i>${esc(t)} ${c}</button>`).join("");
   $("types").querySelectorAll(".chip").forEach(c => c.onclick = () => { const t = c.dataset.t; typeOff.has(t) ? typeOff.delete(t) : typeOff.add(t); save(); draw(); });
-  const withPos = D.items.filter(b => b.lat != null).length;
-  const nEst = D.items.filter(b => b.estimated).length;
-  const nAl = D.items.filter(b => b.cls === "alert");
-  $("counts").innerHTML = `<b style="color:#ff8f88">${nAl.length}</b> alerts (${nAl.filter(live).length} transmitting now) · <b>${D.items.length}</b> beacons · ` +
-    `<b>${withPos}</b> with a position${nEst ? ` (${nEst} estimated)` : ""} · ${D.items.filter(b => b.gen === 2).length} second generation`;
+  const visiblePool = D.items.filter(srcOn);
+  const withPos = visiblePool.filter(b => b.lat != null).length;
+  const nEst = visiblePool.filter(b => b.estimated).length;
+  const nAl = visiblePool.filter(b => b.cls === "alert");
+  $("counts").innerHTML = `<b style="color:#ff8f88">${nAl.length}</b> alerts (${nAl.filter(live).length} transmitting now) · <b>${visiblePool.length}</b> beacons · ` +
+    `<b>${withPos}</b> with a position${nEst ? ` (${nEst} estimated)` : ""} · ${visiblePool.filter(b => b.gen === 2).length} second generation`;
   // Globe: alerts large, quiet beacons small and dim, drawn first so alerts sit on top.
   const shown = mapped().sort((a, b) => quiet(b) - quiet(a) || (a.cls === "alert") - (b.cls === "alert"));
   const items = shown.map(b => ({id: b.id, lat: b.lat, lon: b.lon, color: quiet(b) && b.id !== selected ? dimmed(colorOf(b)) : colorOf(b),
     size: b.id === selected ? 14 : b.cls === "alert" ? 13 : quiet(b) ? 5 : 9, shape: b.gen === 2 ? SHAPE.diamond : SHAPE.circle, data: b}));
   for (const x of satsUp()) items.push({id: "sat:" + x.sat, lat: x.now.lat, lon: x.now.lon, color: SAT_COLOR, size: 8, shape: SHAPE.square, data: x});
+  for (const x of leoSatsShown()) items.push({id: "leosat:" + x.sat, lat: x.lat, lon: x.lon, color: LEO_SAT_COLOR, size: 8, shape: SHAPE.square, data: x});
   // The selected beacon's latest attributed burst: where its satellites were, linked beacon ->
   // satellite -> station.
   const sb = selected && D.items.find(b => b.id === selected), links = [];
@@ -273,14 +293,20 @@ function draw() {
   globe.setItems(items);
   globe.select(selected);
   const tracks = opts.tracks ? shown.filter(b => b.track.length > 1).flatMap(b => tracksOf(b).map(points => ({color: b.id === selected ? "#ffffff" : colorOf(b), points}))) : [];
+  // Recent LEOSAR pass ground tracks when LEOSAR satellites are visible.
+  if (opts.sats && D.has_leosar && !srcOff.has("leosar") && D.leosar_tracks) {
+    for (const tr of D.leosar_tracks) if (tr.points && tr.points.length > 1) tracks.push({color: "#1e5b7a", points: tr.points});
+  }
   // Estimated positions: their 95% circle (the selected beacon's too when its frames carry a position).
   for (const b of shown) if (b.est && (b.estimated || b.id === selected))
     tracks.push({color: b.id === selected ? "#ffffff" : colorOf(b), points: ring(b.est.lat, b.est.lon, b.est.r95)});
   globe.setTracks(tracks);
   $("legend").innerHTML = "<span>" + (D.station ? `<span><i style="display:inline-block;width:9px;height:9px;background:#ffd08a;margin-right:5px"></i>${esc(STATION || "station")}</span> · ` : "") +
     "large markers are alerts, small dim ones self-tests and system beacons · ● first generation · ◆ second generation · lines join a beacon's positions" +
-    (nEst ? " · ≈ a position estimated from the relays, circled at 95%" : "") +
-    (satList().length ? ` · <span style="color:${SAT_COLOR}">■</span> SAR satellites in view now · a selected beacon's latest burst links it to the <span style="color:${RELAY_COLOR}">■</span> satellites that relayed it` : "") + "</span>";
+    (nEst ? " · ≈ estimated position, circled at 95%" : "") +
+    (satList().length ? ` · <span style="color:${SAT_COLOR}">■</span> MEOSAR sats` : "") +
+    (D.has_leosar && leoSats().length ? ` · <span style="color:${LEO_SAT_COLOR}">■</span> LEOSAR polar sats` : "") +
+    (satList().length ? ` · <span style="color:${RELAY_COLOR}">■</span> relays for selected burst` : "") + "</span>";
   $("empty").hidden = !!shown.length;
   if (!shown.length) $("empty").textContent = D.items.length ? "No beacon in this window and selection reports a position." +
     (D.positions ? " " + D.positions.text : "") : "No beacons in this window yet.";
@@ -327,6 +353,7 @@ function list() {
 function select(id, fly) {
   if (id === "station") { globe.flyTo(D.station.lat, D.station.lon); return; }
   if (id && id.startsWith("sat:")) { satDetail(id.slice(4)); return; }
+  if (id && id.startsWith("leosat:")) { leoSatDetail(id.slice(7)); return; }
   selected = id;
   globe.select(id);
   $("sel").hidden = !id;
@@ -355,20 +382,45 @@ function satDetail(name) {
   if (n) globe.flyTo(n.lat, n.lon);
 }
 
+function leoSatDetail(name) {
+  const x = leoSats().find(s => s.sat === name);
+  if (!x) return;
+  selected = null; globe.select(null); draw();
+  const rows = [["Satellite", x.sat], ["Payload", `${x.sarp} (${x.agency})`],
+    ["Subpoint", `${fmtPos(x.lat, x.lon)} · ${Math.round(x.alt)} km up`],
+    ["From station", x.el != null ? `${x.el.toFixed(1)}° el, ${x.az.toFixed(0)}° az` : "—"]];
+  $("sel").hidden = false;
+  $("sel").innerHTML = `<h2><i style="display:inline-block;width:10px;height:10px;background:${LEO_SAT_COLOR}"></i><span style="font-family:ui-monospace,monospace">${esc(x.sat)}</span>` +
+    `<button type="button" class="x" id="selx" title="Close">×</button></h2><dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>` +
+    `<div class="acts"><a class="chip" href="leosar">LEOSAR passes &amp; schedule</a></div>`;
+  $("selx").onclick = () => { $("sel").hidden = true; };
+  globe.flyTo(x.lat, x.lon);
+}
+
 function detail() {
   const b = D.items.find(x => x.id === selected);
   if (!b) { $("sel").hidden = true; return; }
+  const hasMeo = !b.src || b.src.includes("meosar"), hasLeo = !!(b.src && b.src.includes("leosar"));
+  const srcTxt = hasMeo && hasLeo ? "MEOSAR + LEOSAR" : hasLeo ? "LEOSAR (1544.5 MHz PDS)" : "MEOSAR";
   const rel = b.relay ? b.relay.sats.map(r => `${r.sat} (${r.el.toFixed(0)}°)`).join(", ") + ` · ${ts(b.relay.t)}` : "";
+  const estText = b.est ? (b.est.source === "leosar_doppler"
+    ? (b.estimated ? "" : `${fmtPos(b.est.lat, b.est.lon)} ±${kmFmt(b.est.r95)} km · `) +
+      `LEOLUT Doppler S-curve: ${b.est.bursts} bursts, RMS ${b.est.fit} Hz` +
+      (b.est.truth_km != null ? ` · ${kmFmt(b.est.truth_km)} km from GPS` : "") +
+      (b.est.mirror_lat != null ? ` · mirror ${fmtPos(b.est.mirror_lat, b.est.mirror_lon)}` : "")
+    : (b.estimated ? "" : `${fmtPos(b.est.lat, b.est.lon)} ±${kmFmt(b.est.r95)} km · `) +
+      `from the relays: ${b.est.fit} of ${b.est.bursts} bursts fit over ${b.est.span_h} h${b.est.quality === "rough" ? " · rough, many bursts disagree" : ""}` +
+      (b.est.truth_km != null ? ` · ${kmFmt(b.est.truth_km)} km from its own position` +
+        (!b.estimated && coarse(b.lat, b.lon) ? " (a coarse one, to 0.5°)" : "") : "")) : "";
   const rows = [
+    ...(D.has_leosar ? [["Source", srcTxt]] : []),
     ["Type", KIND[b.btype] || b.btype || ""], ["Status", CLS_TEXT[b.cls] + (b.cls === "alert" ? (live(b) ? " · transmitting now" : ` · last heard ${age(b.last)} ago`) : "")],
     ["Identification", b.ident], ["Country", `${b.country_name || ""} ${b.country ?? ""}`],
     ["Position", b.lat != null ? (b.estimated ? "≈ " : "") + `<a href="https://www.openstreetmap.org/?mlat=${b.lat}&mlon=${b.lon}#map=9/${b.lat}/${b.lon}" target="_blank" rel="noopener">${fmtPos(b.lat, b.lon)}</a>` +
       (b.estimated ? ` ±${kmFmt(b.est.r95)} km` : "") + (b.track.length > 1 ? ` · ${b.track.length} positions` : "") : "none in its frames"],
-    ...(b.est ? [["Estimated", (b.estimated ? "" : `${fmtPos(b.est.lat, b.est.lon)} ±${kmFmt(b.est.r95)} km · `) +
-      `from the relays: ${b.est.fit} of ${b.est.bursts} bursts fit over ${b.est.span_h} h${b.est.quality === "rough" ? " · rough, many bursts disagree" : ""}` +
-      (b.est.truth_km != null ? ` · ${kmFmt(b.est.truth_km)} km from its own position` +
-        (!b.estimated && coarse(b.lat, b.lon) ? " (a coarse one, to 0.5°)" : "") : "")]] : []),
-    ["Bursts", `${b.bursts} in this window · best Eb/N0 ${f1(b.ebn0)} dB · up to ${b.relays} satellites`],
+    ...(b.est ? [["Estimated", estText]] : []),
+    ...(hasMeo ? [["MEOSAR", `${b.bursts} bursts · best Eb/N0 ${f1(b.ebn0)} dB · up to ${b.relays} satellites`]] : []),
+    ...(b.leosar ? [["LEOSAR", `${b.leosar.bursts} msgs (RT ${b.leosar.rt} / PB ${b.leosar.pb}) · ${b.leosar.sat}${b.leosar.pe_dbm != null ? ` · Pe ${b.leosar.pe_dbm} dBm` : ""}`]] : []),
     ["First heard", ts(b.first)], ["Last heard", `${ts(b.last)} (${age(b.last)} ago)`],
     ...(rel ? [["Relayed by", rel]] : []),
   ];
@@ -378,7 +430,8 @@ function detail() {
     (b.fields && b.fields.length ? `<div class="fields">${b.fields.map(esc).join("\n")}</div>` : "") +
     `<div class="acts">${b.lat != null ? '<button type="button" class="chip" id="selc">Center on globe</button>' : ""}` +
     (b.track.length > 1 ? '<button type="button" class="chip" id="selt">Fit track</button>' : "") +
-    `<a class="chip" href="./?beacon=${encodeURIComponent(b.id)}">All bursts in the tables</a></div>`;
+    (hasMeo ? `<a class="chip" href="./?beacon=${encodeURIComponent(b.id)}">MEOSAR bursts</a>` : "") +
+    (hasLeo ? `<a class="chip" href="leosar?beacon=${encodeURIComponent(b.id)}">LEOSAR detail</a>` : "") + `</div>`;
   $("selx").onclick = () => select(null);
   if ($("selc")) $("selc").onclick = () => globe.flyTo(b.lat, b.lon, Math.min(globe.view.dist, 1.6));
   if ($("selt")) $("selt").onclick = () => globe.fit(b.track.map(p => ({lat: p[1], lon: p[2]})));
@@ -406,6 +459,7 @@ function labels() {
   if (opts.labels && (shown.length <= 40 || globe.view.dist < 1.9))
     for (const b of shown) { if (n >= 120) break; if (b.id !== selected && !hot(b) && (!quiet(b) || globe.view.dist < 1.9)) put(b.lat, b.lon, lab(b), ""); }
   if (opts.labels) for (const x of satsUp()) put(x.now.lat, x.now.lon, x.sat, "sat");
+  if (opts.labels) for (const x of leoSatsShown()) put(x.lat, x.lon, x.sat.split(" ")[0], "sat");
   if (D.station) put(D.station.lat, D.station.lon, STATION || "station", "st");
   const s = selected && shown.find(b => b.id === selected);
   if (s && s.relay) for (const r of s.relay.sats) put(r.lat, r.lon, r.sat, "rel");

@@ -31,6 +31,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import leosar_api
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = "observatory.db"
 PORT = 8896
@@ -436,6 +438,7 @@ STATIC_TYPES = {".js": "text/javascript", ".json": "application/json", ".jpg": "
 
 class Handler(BaseHTTPRequestHandler):
     db_path = DB_PATH
+    leosar_db = ""
     station = ""
     where = None
     server_version = "meosar-observatory"
@@ -466,10 +469,12 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         arg = lambda k: (q.get(k, [None])[0] or None)
-        if u.path in ("/", "/index.html", "/globe", "/coverage"):
-            name = {"/globe": "globe.html", "/coverage": "coverage.html"}.get(u.path, "page.html")
+        if u.path in ("/", "/index.html", "/leosar", "/globe", "/coverage"):
+            name = {"/leosar": "leosar.html", "/globe": "globe.html", "/coverage": "coverage.html"}.get(u.path, "page.html")
+            has_leo = "1" if self.leosar_db else "0"
             with open(os.path.join(HERE, name), encoding="utf-8") as f:
-                self._send(200, f.read().replace("__STATION__", self.station), "text/html; charset=utf-8")
+                html = f.read().replace("__STATION__", self.station).replace("__HAS_LEOSAR__", has_leo)
+                self._send(200, html, "text/html; charset=utf-8")
         elif u.path.startswith("/static/"):
             root = os.path.join(HERE, "static")
             path = os.path.realpath(os.path.join(root, u.path[len("/static/"):]))
@@ -483,13 +488,40 @@ class Handler(BaseHTTPRequestHandler):
             cache = "max-age=86400" if "/vendor/" in path else "no-cache"
             self._send(200, body, STATIC_TYPES.get(ext, "application/octet-stream"), cache)
         elif u.path == "/api/map":
-            self._json(build_map, self.db_path, arg("hours"), self.where)
+            def _map_combined(db, hours, where, leo_db):
+                try:
+                    m = build_map(db, hours, where)
+                except sqlite3.OperationalError:
+                    m = {"generated": time.time(), "newest": None, "hours": int(hours or 24), "items": [],
+                         "station": where, "rx": None, "last_rollup": None, "satellites": None, "positions": None}
+                return leosar_api.merge_into_map(m, leo_db, hours)
+            self._json(_map_combined, self.db_path, arg("hours"), self.where, self.leosar_db)
         elif u.path == "/api/coverage":
             self._json(build_coverage, self.db_path, arg("hours"), self.where)
         elif u.path == "/api/overview":
             self._json(build_overview, self.db_path, arg("hours"), self.where)
         elif u.path == "/api/beacon":
             self._json(build_beacon, self.db_path, arg("id"))
+        elif u.path == "/api/leosar/overview":
+            if not self.leosar_db:
+                self._send(404, json.dumps({"error": "leosar not configured"}), "application/json")
+            else:
+                self._json(leosar_api.build_overview, self.leosar_db, arg("hours"), self.station, self.where)
+        elif u.path == "/api/leosar/pass":
+            if not self.leosar_db:
+                self._send(404, json.dumps({"error": "leosar not configured"}), "application/json")
+            else:
+                self._json(leosar_api.build_pass_detail, self.leosar_db, arg("id"))
+        elif u.path == "/api/leosar/beacon":
+            if not self.leosar_db:
+                self._send(404, json.dumps({"error": "leosar not configured"}), "application/json")
+            else:
+                self._json(leosar_api.build_beacon_detail, self.leosar_db, arg("id"))
+        elif u.path == "/api/leosar/coverage":
+            if not self.leosar_db:
+                self._send(404, json.dumps({"error": "leosar not configured"}), "application/json")
+            else:
+                self._json(leosar_api.build_coverage, self.leosar_db, arg("hours"), self.station, self.where)
         elif u.path == "/healthz":
             self._send(200, "ok", "text/plain")
         else:
@@ -501,12 +533,14 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description="MEOSAR Observatory server")
     ap.add_argument("--db", default=DB_PATH)
+    ap.add_argument("--leosar-db", default="", help="optional LEOSAR SQLite database (enables LEOSAR tab, unified globe & coverage)")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--station", default="", help="station name for the page header")
     ap.add_argument("--where", default="", help="station position LAT,LON for the globe (empty = not shown)")
     a = ap.parse_args()
     Handler.db_path = a.db
+    Handler.leosar_db = a.leosar_db.strip()
     Handler.station = a.station
     try:
         lat, lon = (float(x) for x in a.where.split(","))
@@ -514,7 +548,8 @@ def main():
     except ValueError:
         Handler.where = None
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    print(f"meosar observatory: http://{a.host}:{a.port}/  db={a.db}", flush=True)
+    leo_s = f"  leosar_db={Handler.leosar_db}" if Handler.leosar_db else ""
+    print(f"meosar observatory: http://{a.host}:{a.port}/  db={a.db}{leo_s}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

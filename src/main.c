@@ -23,6 +23,7 @@
 #include "fgb_demod.h"
 #include "fgb_repeat.h"
 #include "input.h"
+#include "leosar_worker.h"
 #include "out.h"
 #include "sgb_rx.h"
 #include "version.h"
@@ -158,6 +159,11 @@ static void usage(void) {
 	        "  --sgb-thr Z (20) acquisition threshold      --sgb-prez Z (7) preamble threshold\n"
 	        "  -u HOST:PORT     UDP output (repeatable)    -q  nothing on stdout\n"
 	        "  --archive DIR    also append records to DIR/meosar-YYYY-MM-DD.jsonl (UTC day)\n"
+	        "  --leosar-archive DIR  also run concurrent 1544.5 MHz LEOSAR PDS decoder, writing\n"
+	        "                   DIR/leosar-YYYY-MM-DD.jsonl for leosar-observatory\n"
+	        "  --leosar-freq HZ      LEOSAR downlink frequency (default 1544.5e6)\n"
+	        "  --leosar-dc-notch HZ  LEOSAR acquisition DC notch half-width (auto: 400 Hz at DC, 0 offset)\n"
+	        "  --leosar-chase N      LEOSAR Chase-II soft BCH order (default 8)\n"
 	        "  --stats S        status records: one at start, one after a minute, then every S seconds;\n"
 	        "                   the progress line on stderr then follows them instead of every block\n"
 	        "  --diag-subthr    also emit near-miss FGB/SGB sub-threshold candidates (fgb_subthr/sgb_subthr)\n"
@@ -307,6 +313,7 @@ typedef struct {
 	input_t *in;
 	band_t *bands;
 	int nb;
+	leosar_worker_t *leo;
 	double fs, f1;
 	long long skip, total;     // input samples to skip first; to read in all (-1: no limit)
 	long long processed_to;    // band index processing has finished with
@@ -333,6 +340,7 @@ static void *reader_main(void *arg) {
 		if (k <= 0) break;
 		done += k;
 		for (int i = 0; i < k; i++) xin[i] = iq[2 * i] + iq[2 * i + 1] * I;
+		if (R->leo) leosar_worker_push(R->leo, xin, (size_t)k);
 		pthread_mutex_lock(&R->mu);
 		// back-pressure: stay at most AHEAD_S of band data ahead of what processing still needs
 		while (!stop && R->nb && R->bands[0].len > (size_t)(AHEAD_S * R->f1)) pthread_cond_wait(&R->cv, &R->mu);
@@ -382,10 +390,13 @@ int main(int argc, char **argv) {
 	int L = 10, combine = 1, bias = 0, quiet = 0, with_llr = 1, do_sgb = 1, sgb_threads = 4;
 	double sgb_span = 8000, sgb_thr = 20, sgb_prez = 7, stats_s = 0, repeat_win = 1200;
 	int do_repeat = 1, fgb_threads = 0, diag_subthr = 0;
+	const char *leosar_archive = NULL;
+	double leosar_freq = 1544.5e6, leosar_dc_notch = -1.0;
+	int leosar_chase = 8;
 	static struct option lo[] = {
 		{"start", 1, 0, 1}, {"dur", 1, 0, 2}, {"bands", 1, 0, 3}, {"thr", 1, 0, 4}, {"L", 1, 0, 5},
 		{"no-combine", 0, 0, 6}, {"no-llr", 0, 0, 7}, {"no-sgb", 0, 0, 8}, {"sgb-threads", 1, 0, 9},
-		{"sgb-span", 1, 0, 10}, {"sgb-thr", 1, 0, 11}, {"sgb-prez", 1, 0, 12}, {"archive", 1, 0, 13}, {"stats", 1, 0, 14}, {"no-repeat", 0, 0, 15}, {"repeat-window", 1, 0, 16}, {"fgb-threads", 1, 0, 17}, {"diag-subthr", 0, 0, 18}, {"help", 0, 0, 'h'}, {"version", 0, 0, 'V'}, {0, 0, 0, 0}};
+		{"sgb-span", 1, 0, 10}, {"sgb-thr", 1, 0, 11}, {"sgb-prez", 1, 0, 12}, {"archive", 1, 0, 13}, {"stats", 1, 0, 14}, {"no-repeat", 0, 0, 15}, {"repeat-window", 1, 0, 16}, {"fgb-threads", 1, 0, 17}, {"diag-subthr", 0, 0, 18}, {"leosar-archive", 1, 0, 19}, {"leosar-freq", 1, 0, 20}, {"leosar-dc-notch", 1, 0, 21}, {"leosar-chase", 1, 0, 22}, {"help", 0, 0, 'h'}, {"version", 0, 0, 'V'}, {0, 0, 0, 0}};
 	int o;
 	while ((o = getopt_long(argc, argv, "i:F:c:s:g:bu:qhV", lo, NULL)) != -1) {
 		switch (o) {
@@ -415,6 +426,10 @@ int main(int argc, char **argv) {
 		case 16: repeat_win = atof(optarg); break;
 		case 17: fgb_threads = atoi(optarg); break;
 		case 18: diag_subthr = 1; break;
+		case 19: leosar_archive = optarg; break;
+		case 20: leosar_freq = atof(optarg); break;
+		case 21: leosar_dc_notch = atof(optarg); break;
+		case 22: leosar_chase = atoi(optarg); break;
 		case 'V': printf("meosar-rx %s\n", MEOSAR_VERSION); return 0;
 		default: usage(); return o == 'h' ? 0 : 1;
 		}
@@ -426,7 +441,8 @@ int main(int argc, char **argv) {
 		// An RTL dongle drops samples at 2.5 MS/s (not a clean divide of its 28.8 MHz crystal) and
 		// is clean at 2.56, which still leaves each band stream (fs/20) room for its 126 kHz.
 		if (!rate_set && !strncmp(inspec, "rtl_tcp", 7)) rate = 2.56e6;
-		live_opts_t lo2 = {.center_hz = center, .rate = rate, .half_span = 0.5e6, .gain = gain, .bias = bias};
+		double half_span = fmax(0.5e6, fmax(fabs(1544.96e6 - center), fabs(1544.04e6 - center)) + 50e3);
+		live_opts_t lo2 = {.center_hz = center, .rate = rate, .half_span = half_span, .gain = gain, .bias = bias};
 		in = input_open_live(inspec, &lo2);
 	} else {
 		in = input_open_file(inspec, fmt ? iq_format_parse(fmt) : -1);
@@ -470,11 +486,28 @@ int main(int argc, char **argv) {
 	long long n_sgb = 0, n_sgb_peaks = 0, drop_windows = 0, prev_dropped = 0;
 	double tot_fgb_ms = 0, tot_sgb_ms = 0, tot_stall_ms = 0;
 
+	leosar_worker_t *leo = NULL;
+	if (leosar_archive) {
+		leosar_worker_cfg_t lcfg = {
+			.archive_dir = leosar_archive,
+			.fs = fs,
+			.center_hz = fc,
+			.downlink_hz = leosar_freq,
+			.dc_notch_hz = leosar_dc_notch,
+			.chase_L = leosar_chase,
+			.live = in->live,
+			.start_ms = in->start_ms,
+			.start_offset_s = start
+		};
+		leo = leosar_worker_new(&lcfg);
+		if (!leo) { in->close(in); out_close(); return 1; }
+	}
+
 	// Reader thread: pulls the input continuously and channelises it into the band streams, so a
 	// live SDR is never left waiting while a block is being processed. It stays at most AHEAD_S of
 	// band data ahead of processing (for files this is the back-pressure; for live input, falling
 	// that far behind means dropped samples, which are counted).
-	reader_t R = {.in = in, .bands = bands, .nb = nb, .fs = fs, .f1 = f1,
+	reader_t R = {.in = in, .bands = bands, .nb = nb, .leo = leo, .fs = fs, .f1 = f1,
 	              .skip = (long long)(start * fs),
 	              .total = dur > 0 ? (long long)(dur * fs) : -1};
 	pthread_mutex_init(&R.mu, NULL);
@@ -626,10 +659,19 @@ int main(int argc, char **argv) {
 			          tot_fgb_ms, tot_sgb_ms, tot_stall_ms, drop_windows, n_sgb_peaks);
 			next_stat += stats_s * ceil((t_block - next_stat + 1e-9) / stats_s);
 		}
-		if (report) fprintf(stderr, "[%7.1f s] FGB candidates %lld accepted %lld, repeats %lld, SGB accepted %lld (peaks %lld)  fgb %.0fms sgb %.0fms stall %.0fms  cpu %.2f core-s/s, wall %.2fx real time, buffered %.1f s%s",
-		        t_block, n_cand, n_acc, n_rep, n_sgb, n_sgb_peaks, tot_fgb_ms, tot_sgb_ms, tot_stall_ms,
-		        cpu / fmax(t_block - start, 1e-9), (t_block - start) / fmax(wall, 1e-9),
-		        (double)ahead / f1, dropped ? "" : "\n");
+		if (report) {
+			fprintf(stderr, "[%7.1f s] FGB candidates %lld accepted %lld, repeats %lld, SGB accepted %lld (peaks %lld)",
+			        t_block, n_cand, n_acc, n_rep, n_sgb, n_sgb_peaks);
+			if (leo) {
+				long long lm = 0, lb = 0, ld = 0;
+				leosar_worker_stats(leo, &lm, &lb, &ld);
+				fprintf(stderr, ", LEOSAR msgs %lld (blocks %lld%s)", lm, lb, ld ? ", dropped" : "");
+			}
+			fprintf(stderr, "  fgb %.0fms sgb %.0fms stall %.0fms  cpu %.2f core-s/s, wall %.2fx real time, buffered %.1f s%s",
+			        tot_fgb_ms, tot_sgb_ms, tot_stall_ms,
+			        cpu / fmax(t_block - start, 1e-9), (t_block - start) / fmax(wall, 1e-9),
+			        (double)ahead / f1, dropped ? "" : "\n");
+		}
 		if (report && dropped) fprintf(stderr, "  DROPPED %lld samples (%.2f s, %lld windows)\n", dropped, dropped / fs, drop_windows);
 		if (eof) break;
 	}
@@ -639,6 +681,7 @@ int main(int argc, char **argv) {
 	pthread_mutex_unlock(&R.mu);
 	in->close(in);
 	pthread_join(rth, NULL);
+	if (leo) leosar_worker_finish(leo);
 	pool_free(&pool);
 	out_close();
 	return 0;
