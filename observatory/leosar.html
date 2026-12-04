@@ -32,6 +32,8 @@
   .badge{display:inline-block;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:600}
   .b-rt{background:#153622;color:#7ee787} .b-pb{background:#281e3b;color:#d2b4ff}
   .b-geo{background:#14273b;color:#79c0ff} .b-orb{background:#332811;color:#f0c674}
+  .cd-val{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.6px;color:var(--accent)}
+  .cd-soon{color:var(--warn)} .cd-live{color:var(--ok)}
   .chart-wrap{margin-top:10px;background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:10px}
   .grid2{display:grid;grid-template-columns:1.2fr 1fr;gap:16px}
   @media(max-width:960px){.grid2{grid-template-columns:1fr}}
@@ -71,7 +73,7 @@
       <table><thead><tr><th>Satellite</th><th>SARP</th><th>Subpoint</th><th>El / Az</th></tr></thead>
       <tbody id="sats"></tbody></table>
       <h2 style="margin-top:14px">Next Passes (&ge;5&deg;)</h2>
-      <table><thead><tr><th>AOS (UTC)</th><th>Satellite</th><th>Max El</th><th>Dur</th></tr></thead>
+      <table><thead><tr><th>In</th><th>AOS (UTC)</th><th>Satellite</th><th>Max El</th><th>Dur</th></tr></thead>
       <tbody id="nextp"></tbody></table>
     </section>
   </div>
@@ -96,8 +98,55 @@ const STATION = "__STATION__";
 const $ = id => document.getElementById(id);
 const fmtT = t => t ? new Date(t * 1000).toISOString().replace('T',' ').slice(0,19) + 'Z' : '—';
 const fmtPos = (la, lo) => (la != null && lo != null) ? `${la.toFixed(3)}, ${lo.toFixed(3)}` : '—';
+const fmtHMS = s => {
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return `${String(h).padStart(2,'0')}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`;
+};
+let NEXT_PASSES = [];
 try { const h = localStorage.getItem('meosar.hours'); if (h !== null && [...$('hours').options].some(o => o.value === h)) $('hours').value = h; } catch (e) {}
 if (STATION) { $('station').textContent = ' · ' + STATION; document.title = 'SARSAT LEOSAR · ' + STATION; }
+
+function tickCountdown() {
+  const now = Date.now() / 1000;
+  const upcoming = NEXT_PASSES.filter(p => p.los > now);
+  const kEl = $('cdKey'), vEl = $('cdVal'), sEl = $('cdSub');
+  if (vEl) {
+    if (!upcoming.length) {
+      kEl.textContent = 'Next Pass';
+      vEl.className = 'v cd-val';
+      vEl.textContent = '—';
+      sEl.textContent = 'Set station LAT,LON for predictions';
+    } else {
+      const p = upcoming[0];
+      if (now >= p.aos) {
+        const rem = p.los - now;
+        const mm = String(Math.floor(rem / 60)).padStart(2, '0'), ss = String(Math.floor(rem % 60)).padStart(2, '0');
+        kEl.textContent = 'Pass In Progress';
+        vEl.className = 'v cd-val cd-live';
+        vEl.textContent = `LIVE ${mm}:${ss}`;
+        sEl.textContent = `${p.sat} · max ${p.max_el}° el (LOS)`;
+      } else {
+        const dt = p.aos - now;
+        kEl.textContent = 'Next Pass';
+        vEl.className = 'v cd-val' + (dt < 300 ? ' cd-soon' : '');
+        vEl.textContent = fmtHMS(dt);
+        sEl.textContent = `${p.sat} · max ${p.max_el}° el`;
+      }
+    }
+  }
+  document.querySelectorAll('#nextp td.cd-cell').forEach(td => {
+    const aos = Number(td.dataset.aos), los = Number(td.dataset.los);
+    if (now >= los) td.innerHTML = '<span style="color:var(--dim)">ended</span>';
+    else if (now >= aos) {
+      const rem = los - now;
+      td.innerHTML = `<span class="badge b-rt">LIVE ${String(Math.floor(rem/60)).padStart(2,'0')}:${String(Math.floor(rem%60)).padStart(2,'0')}</span>`;
+    } else {
+      const dt = aos - now;
+      td.innerHTML = `<span class="cd-val${dt < 300 ? ' cd-soon' : ''}">${fmtHMS(dt)}</span>`;
+    }
+  });
+}
 
 async function load() {
   const h = $('hours').value;
@@ -113,12 +162,15 @@ async function load() {
   $('status').textContent = d.newest ? `updated ${fmtT(d.newest)}` : 'no data yet';
 
   const s = d.summary;
-  $('cards').innerHTML = [
-    ['Passes', s.passes, '1544.5 MHz locked'],
-    ['Unique Beacons', s.beacons, `${s.with_gps} with GPS`],
-    ['PDS Messages', s.msgs_total, `RT ${s.msgs_rt} / Global PB ${s.msgs_pb}`],
-    ['Doppler Fixes', s.geolocs, 'Single-sat LEOLUT curve'],
-  ].map(([k,v,sub]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`).join('');
+  NEXT_PASSES = d.next_passes || [];
+  $('cards').innerHTML =
+    `<div class="card"><div class="k" id="cdKey">Next Pass</div><div class="v cd-val" id="cdVal">—</div><div class="s" id="cdSub"></div></div>` +
+    [
+      ['Passes', s.passes, '1544.5 MHz locked'],
+      ['Unique Beacons', s.beacons, `${s.with_gps} with GPS`],
+      ['PDS Messages', s.msgs_total, `RT ${s.msgs_rt} / Global PB ${s.msgs_pb}`],
+      ['Doppler Fixes', s.geolocs, 'Single-sat LEOLUT curve'],
+    ].map(([k,v,sub]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`).join('');
 
   $('passes').innerHTML = d.passes.length ? d.passes.map(p => `
     <tr class="click" onclick="showPass(${p.id})">
@@ -137,8 +189,10 @@ async function load() {
     <td class="mono">${x.el != null ? x.el + '° / ' + x.az + '°' : '—'}</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--dim)">No TLEs loaded.</td></tr>';
 
   $('nextp').innerHTML = d.next_passes.slice(0, 8).map(p => `<tr>
+    <td class="mono cd-cell" data-aos="${p.aos}" data-los="${p.los}">—</td>
     <td class="mono">${fmtT(p.aos)}</td><td><b>${p.sat}</b></td>
-    <td>${p.max_el}°</td><td>${Math.floor(p.dur_s/60)}m${String(p.dur_s%60).padStart(2,'0')}s</td></tr>`).join('') || '<tr><td colspan="4" style="color:var(--dim)">Set --where LAT,LON for pass predictions.</td></tr>';
+    <td>${p.max_el}°</td><td>${Math.floor(p.dur_s/60)}m${String(p.dur_s%60).padStart(2,'0')}s</td></tr>`).join('') || '<tr><td colspan="5" style="color:var(--dim)">Set --where LAT,LON for pass predictions.</td></tr>';
+  tickCountdown();
 
   $('beacons').innerHTML = d.beacons.length ? d.beacons.map(b => {
     const badges = [
@@ -226,6 +280,7 @@ load().then(() => {
   if (want) showBeacon(want);
 });
 setInterval(load, 15000);
+setInterval(tickCountdown, 1000);
 </script>
 </body>
 </html>
