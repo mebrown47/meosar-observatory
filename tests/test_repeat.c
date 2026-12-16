@@ -163,6 +163,51 @@ int main(void) {
 		if (bad) fails++;
 		fgb_repeat_free(R);
 	}
+	// 6. Relay combining: same-band (<= 40 ms, > 20 Hz), cross-constellation (GLONASS + Galileo
+	//    up to 70 ms with positive BCH-1 correlation), duplicate-carrier suppression, unrelated
+	//    cross-band rejection, and quiet-band isolation.
+	{
+		int xconst_ok = 0, same_ok = 0, dup_ok = 1, far_same_ok = 1, unrel_ok = 1, quiet_ok = 1;
+		for (int trial = 0; trial < 20; trial++) {
+			fgb_rec_t recs[8];
+			// 6a. Same-band pair 35 ms apart, 500 Hz apart at -0.5 dB each -> combines & decodes
+			burst(a, -0.5, 10.000, &recs[0]); recs[0].band = "galileo"; recs[0].f_hz = 1544.1000e6;
+			burst(a, -0.5, 10.035, &recs[1]); recs[1].band = "galileo"; recs[1].f_hz = 1544.1005e6;
+			int n = fgb_combine_relays(recs, 2, 8, 10);
+			if (n == 3 && recs[2].combined == 2 && recs[2].frame.ok && !memcmp(recs[2].frame.bits + 24, a + 24, 82))
+				same_ok++;
+
+			// 6b. Duplicate carrier (< 20 Hz apart) must NOT combine
+			burst(a, 1.0, 20.000, &recs[0]); recs[0].band = "galileo"; recs[0].f_hz = 1544.100000e6;
+			burst(a, 1.0, 20.005, &recs[1]); recs[1].band = "galileo"; recs[1].f_hz = 1544.100010e6;
+			if (fgb_combine_relays(recs, 2, 8, 10) != 2) dup_ok = 0;
+
+			// 6c. Same-band > 40 ms apart (55 ms) must NOT combine
+			burst(a, 1.0, 30.000, &recs[0]); recs[0].band = "galileo"; recs[0].f_hz = 1544.1000e6;
+			burst(a, 1.0, 30.055, &recs[1]); recs[1].band = "galileo"; recs[1].f_hz = 1544.1010e6;
+			if (fgb_combine_relays(recs, 2, 8, 10) != 2) far_same_ok = 0;
+
+			// 6d. Cross-constellation (GLONASS + Galileo) 55 ms apart at -0.5 dB each -> combines & decodes
+			burst(a, -0.5, 40.000, &recs[0]); recs[0].band = "glonass"; recs[0].f_hz = 1544.9000e6;
+			burst(a, -0.5, 40.055, &recs[1]); recs[1].band = "galileo"; recs[1].f_hz = 1544.1000e6;
+			n = fgb_combine_relays(recs, 2, 8, 10);
+			if (n == 3 && recs[2].combined == 2 && recs[2].frame.ok && !memcmp(recs[2].frame.bits + 24, a + 24, 82))
+				xconst_ok++;
+
+			// 6e. Unrelated beacons (a on GLONASS, b on Galileo) 30 ms apart must NOT cross-combine
+			burst(a, 2.0, 50.000, &recs[0]); recs[0].band = "glonass"; recs[0].f_hz = 1544.9000e6;
+			burst(b, 2.0, 50.030, &recs[1]); recs[1].band = "galileo"; recs[1].f_hz = 1544.1000e6;
+			if (fgb_combine_relays(recs, 2, 8, 10) != 2) unrel_ok = 0;
+
+			// 6f. Quiet test band must NEVER combine with a real SAR band
+			burst(a, 2.0, 60.000, &recs[0]); recs[0].band = "quiet";   recs[0].f_hz = 1543.7500e6;
+			burst(a, 2.0, 60.010, &recs[1]); recs[1].band = "galileo"; recs[1].f_hz = 1544.1000e6;
+			if (fgb_combine_relays(recs, 2, 8, 10) != 2) quiet_ok = 0;
+		}
+		printf("relay combining: same-band %d/20, cross-constellation(55ms) %d/20, guards(dup=%d far=%d unrel=%d quiet=%d)\n",
+		       same_ok, xconst_ok, dup_ok, far_same_ok, unrel_ok, quiet_ok);
+		if (same_ok < 18 || xconst_ok < 18 || !dup_ok || !far_same_ok || !unrel_ok || !quiet_ok) fails++;
+	}
 	printf(fails ? "FAILED\n" : "all ok\n");
 	return fails != 0;
 }

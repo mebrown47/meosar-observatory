@@ -41,8 +41,14 @@ typedef struct {
 int fgb_process_candidate(const cf_t *y, size_t n, double f1, double mid, double t_y0,
                           double t_frame, double f_abs, int L, fgb_rec_t *r);
 int fgb_accept(const fgb_rec_t *r);
-// Groups relays of one burst (within 40 ms, carriers > 20 Hz apart) and decodes their summed
-// LLRs. Appends combined records after the n inputs; returns the new total.
+#define FGB_RELAY_WIN_S        0.040   // max single-constellation two-way slant-range arrival spread (s)
+#define FGB_RELAY_XCONST_WIN_S 0.070   // max cross-constellation (Galileo+GLONASS) arrival spread (s)
+#define FGB_RELAY_MIN_DF_HZ    20.0    // minimum carrier separation to avoid duplicate-detection merges (Hz)
+#define FGB_RELAY_XCONST_MIN_Z 2.0     // minimum BCH-1 soft-bit correlation for cross-constellation merge
+
+// Groups relays of one burst (within FGB_RELAY_WIN_S same-band, or FGB_RELAY_XCONST_WIN_S across
+// Galileo/GLONASS with positive BCH-1 soft correlation; carriers > FGB_RELAY_MIN_DF_HZ apart) and
+// decodes their summed LLRs. Appends combined records after the n inputs; returns the new total.
 int fgb_combine_relays(fgb_rec_t *recs, int n, int cap, int L);
 
 #endif

@@ -223,8 +223,8 @@ static void emit(const fgb_rec_t *r, const fgb_rec_t *all, double t0_ms, int wit
 			const fgb_rec_t *q = &all[r->relay_idx[k]];
 			char qh[40] = "";
 			if (q->accept && q->frame.nbits) fgb_hex(q->frame.bits, q->frame.nbits, qh);
-			jb_printf(&b, "%s{\"f_hz\": %.1f, \"ebn0\": %.2f, \"dt_ms\": %.2f, \"hex\": \"%s\"}", k ? ", " : "",
-			          q->f_hz, q->ebn0, 1e3 * (q->t_cw - r->t_cw), qh);
+			jb_printf(&b, "%s{\"band\": \"%s\", \"f_hz\": %.1f, \"ebn0\": %.2f, \"dt_ms\": %.2f, \"hex\": \"%s\"}", k ? ", " : "",
+			          q->band ? q->band : "", q->f_hz, q->ebn0, 1e3 * (q->t_cw - r->t_cw), qh);
 		}
 		jb_raw(&b, "]");
 	} else {
@@ -587,8 +587,6 @@ int main(int argc, char **argv) {
 		int nrec = 0, j = 0;
 		for (int bi = 0; bi < nb; bi++) {
 			band_t *b = &bands[bi];
-			double t_y0 = t_y0s[bi];
-			int first = nrec;
 			for (; j < nj && W.jb[j] == bi; j++) {
 				if (nrec >= cap - 64) continue;
 				if (!W.jok[j]) continue;
@@ -597,22 +595,28 @@ int main(int argc, char **argv) {
 				recs[nrec].band = b->name;
 				nrec++;
 			}
-			n_cand += nrec - first;
-			if (combine) nrec = first + fgb_combine_relays(recs + first, nrec - first, cap - first, L);
-			for (int k = first; k < nrec; k++) {
-				emit(&recs[k], recs + first, in->start_ms, with_llr, had_gap);
-				n_acc += recs[k].accept > 0;
-			}
-			if (rpt) {
-				int nsub_f = 0;
-				int nr = fgb_repeat_block_diag(rpt, recs + first, nrec - first, reps, 256,
-				                               fgb_subs, diag_subthr ? 512 : 0, diag_subthr ? &nsub_f : NULL);
-				for (int k = 0; k < nr; k++) emit_rep(&reps[k], in->start_ms, had_gap);
-				for (int k = 0; k < nsub_f; k++) emit_fgb_subthr(&fgb_subs[k], in->start_ms, had_gap);
-				n_rep += nr;
-			}
-			tot_fgb_ms += mono_ms() - t_fgb0;
-			if (acq) {
+		}
+		n_cand += nrec;
+		// Combine relays across all active SAR bands (same-band <= 40 ms, cross-constellation <= 70 ms
+		// with positive BCH-1 soft correlation), then emit and feed into repeat combining.
+		if (combine) nrec = fgb_combine_relays(recs, nrec, cap, L);
+		for (int k = 0; k < nrec; k++) {
+			emit(&recs[k], recs, in->start_ms, with_llr, had_gap);
+			n_acc += recs[k].accept > 0;
+		}
+		if (rpt) {
+			int nsub_f = 0;
+			int nr = fgb_repeat_block_diag(rpt, recs, nrec, reps, 256,
+			                               fgb_subs, diag_subthr ? 512 : 0, diag_subthr ? &nsub_f : NULL);
+			for (int k = 0; k < nr; k++) emit_rep(&reps[k], in->start_ms, had_gap);
+			for (int k = 0; k < nsub_f; k++) emit_fgb_subthr(&fgb_subs[k], in->start_ms, had_gap);
+			n_rep += nr;
+		}
+		tot_fgb_ms += mono_ms() - t_fgb0;
+		if (acq) {
+			for (int bi = 0; bi < nb; bi++) {
+				band_t *b = &bands[bi];
+				double t_y0 = t_y0s[bi];
 				double t_sgb0 = mono_ms();
 				int nsub_s = 0, npk = 0;
 				int ns = sgb_process_block_diag(acq, loc[bi], len[bi], f1, b->mid, t_y0, t_block, t_stop, sgb_thr, sgb_prez,
@@ -629,7 +633,6 @@ int main(int argc, char **argv) {
 					emit_sgb_subthr(&sgb_subs[k], in->start_ms, had_gap);
 				}
 			}
-			t_fgb0 = mono_ms();
 		}
 		// advance and trim what no later block needs
 		t_block = t_stop;

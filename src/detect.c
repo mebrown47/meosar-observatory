@@ -46,6 +46,7 @@ int fgb_detect(const cf_t *y, size_t n, double f1, double mid, double lo, double
 		double f = (s - N / 2) * f1 / N + mid;
 		if (f >= lo && f < hi) { if (s0 < 0) s0 = s; s1 = s; }
 	}
+	if (s0 < 0) return 0;
 	int nb = s1 - s0 + 1;
 	// One plan per thread: the bands are searched in parallel.
 	static _Thread_local fftwf_plan plan;

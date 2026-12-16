@@ -348,6 +348,26 @@ static int by_tcw(const void *a, const void *b) {
 	return (d > 0) - (d < 0);
 }
 
+// Normalised BCH-1 soft-bit correlation (~N(0,1) for unrelated beacons, >>2 for copies of one burst).
+static double bch1_pair_z(const double *a, const double *b) {
+	double dot = 0, na = 0, nb = 0;
+	for (int i = 24; i < 106; i++) {
+		dot += a[i] * b[i];
+		na += a[i] * a[i];
+		nb += b[i] * b[i];
+	}
+	return (na > 0 && nb > 0) ? (dot / sqrt(na * nb)) * sqrt(82.0) : 0.0;
+}
+
+static int same_band(const char *a, const char *b) {
+	if (!a || !b) return 1;
+	return strcmp(a, b) == 0;
+}
+
+static int is_quiet_band(const char *b) {
+	return b && strcmp(b, "quiet") == 0;
+}
+
 int fgb_combine_relays(fgb_rec_t *recs, int n, int cap, int L) {
 	fgb_rec_t **pool = malloc(sizeof(*pool) * (n + 1));
 	int np = 0;
@@ -361,11 +381,20 @@ int fgb_combine_relays(fgb_rec_t *recs, int n, int cap, int L) {
 		int grp[8], ng = 0;
 		grp[ng++] = i;
 		for (int j = i + 1; j < np && ng < 8; j++) {
-			if (pool[j]->t_cw - pool[i]->t_cw > 0.040) break;
+			double dt = pool[j]->t_cw - pool[i]->t_cw;
+			if (dt > FGB_RELAY_XCONST_WIN_S) break;
 			if (used[j]) continue;
+			int sb = same_band(pool[i]->band, pool[j]->band);
+			if (sb) {
+				if (dt > FGB_RELAY_WIN_S) continue;
+			} else {
+				// Never merge the noise-only test band with real SAR bands.
+				if (is_quiet_band(pool[i]->band) || is_quiet_band(pool[j]->band)) continue;
+				if (bch1_pair_z(pool[i]->llr, pool[j]->llr) < FGB_RELAY_XCONST_MIN_Z) continue;
+			}
 			int same = 0;
 			for (int k = 0; k < ng; k++)
-				if (fabs(pool[j]->f_hz - pool[grp[k]]->f_hz) < 20) same = 1;
+				if (fabs(pool[j]->f_hz - pool[grp[k]]->f_hz) < FGB_RELAY_MIN_DF_HZ) same = 1;
 			if (same) { used[j] = 1; continue; }
 			grp[ng++] = j;
 		}
