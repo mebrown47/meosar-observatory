@@ -142,6 +142,10 @@ def init_db(con):
     _ensure_col("fgb_bursts", "decode_mode", "TEXT DEFAULT 'single'")
     _ensure_col("fgb_bursts", "confirmed", "INTEGER DEFAULT 0")
     _ensure_col("fgb_bursts", "decoy_or_gap_flag", "INTEGER DEFAULT 0")
+    _ensure_col("fgb_bursts", "rep_z", "REAL")
+    _ensure_col("fgb_bursts", "rep_z2", "REAL")
+    _ensure_col("fgb_bursts", "rep_lodds", "REAL")
+    _ensure_col("fgb_bursts", "rep_bursts", "INTEGER")
     _ensure_col("sgb_bursts", "decode_mode", "TEXT DEFAULT 'single'")
     _ensure_col("sgb_bursts", "confirmed", "INTEGER DEFAULT 0")
     _ensure_col("sgb_bursts", "decoy_or_gap_flag", "INTEGER DEFAULT 0")
@@ -537,10 +541,15 @@ class Ingest:
             members, via, dmode = [r], "match", "fgb_match"
         else:
             members, via, dmode = r.get("members") or [], "repeat", "fgb_repeat"
+        r_bursts = 1 if dmode == "fgb_match" else r.get("bursts")
         for m in members:
             tm = self.epoch(m.get("utc")) or t
+            mz = m.get("z")
+            mz2 = m.get("z2") if dmode == "fgb_match" else None
+            mlodds = m.get("lodds") if m.get("lodds") is not None else r.get("lodds")
             bid_id = self.burst(tm, m.get("band"), hexs, m.get("ebn0"), m.get("ebn0"), str(round(m.get("f_hz", 0) / 100)),
-                                0, 1, 0, 0, m.get("f_hz"), None, via, dmode, gap_flag)
+                                0, 1, 0, 0, m.get("f_hz"), None, via, dmode, gap_flag,
+                                rep_z=mz, rep_z2=mz2, rep_lodds=mlodds, rep_bursts=r_bursts)
             f, tc = m.get("f_hz"), m.get("t_cw")
             if f is not None and tc is not None:
                 have = self.con.execute("SELECT k, f_hz FROM copies WHERE gen=1 AND burst=?", (bid_id,)).fetchall()
@@ -549,25 +558,32 @@ class Ingest:
                                      (bid_id, max([k for k, _ in have], default=-1) + 1, tc, f, m.get("ebn0"), m.get("band"), dmode))
 
     def burst(self, t, band, hexs, ebn0, ebn0_any, fb, comb, combined, single, selftest, f_hz, cn0, via,
-              decode_mode="single", gap_flag=0):
+              decode_mode="single", gap_flag=0, rep_z=None, rep_z2=None, rep_lodds=None, rep_bursts=None):
         """One copy of a burst: merged with the beacon's burst within GROUP_S, or a new burst row.
         combined: this copy was not decoded alone (relay-combined, matched or repeat-decoded)."""
         bid = hexs[:15]
-        row = self.con.execute("SELECT id, fbins, comb, ebn0, combined_only, single, via, decode_mode, decoy_or_gap_flag "
+        row = self.con.execute("SELECT id, fbins, comb, ebn0, combined_only, single, via, decode_mode, decoy_or_gap_flag, "
+                               "rep_z, rep_z2, rep_lodds, rep_bursts "
                                "FROM fgb_bursts WHERE bid=? AND t BETWEEN ? AND ? ORDER BY ABS(t-?) LIMIT 1",
                                (bid, t - GROUP_S, t + GROUP_S, t)).fetchone()
         if row:
-            bid_id, fbins, c0, e0, co, s0, via0, dm0, gf0 = row
+            bid_id, fbins, c0, e0, co, s0, via0, dm0, gf0, rz0, rz20, rlo0, rb0 = row
             bins = set(filter(None, (fbins or "").split(","))) | ({fb} if fb else set())
             c = max(c0 or 0, comb)
             e = max(x for x in (e0, ebn0, -99) if x is not None)
             new_dm = best_mode(dm0 or ("fgb_" + via0 if via0 else ("relay_combined" if co else "single")), decode_mode)
             new_via = "" if new_dm in ("single", "relay_combined") else ("match" if new_dm == "fgb_match" else "repeat")
+            if rep_z is not None and (rz0 is None or rep_z > rz0):
+                new_rz, new_rz2 = rep_z, rep_z2
+            else:
+                new_rz, new_rz2 = rz0, rz20
+            new_rlo = max((x for x in (rlo0, rep_lodds) if x is not None), default=None)
+            new_rb = max((x for x in (rb0, rep_bursts) if x is not None), default=None)
             self.con.execute("UPDATE fgb_bursts SET fbins=?, comb=?, relays=?, ebn0=?, combined_only=?, single=?, "
-                             "via=?, decode_mode=?, decoy_or_gap_flag=? WHERE id=?",
+                             "via=?, decode_mode=?, decoy_or_gap_flag=?, rep_z=?, rep_z2=?, rep_lodds=?, rep_bursts=? WHERE id=?",
                              (",".join(sorted(bins)), c, max(len(bins), c, 1),
                               e if e > -99 else None, co and combined, max(s0, single),
-                              new_via, new_dm, max(gf0 or 0, gap_flag), bid_id))
+                              new_via, new_dm, max(gf0 or 0, gap_flag), new_rz, new_rz2, new_rlo, new_rb, bid_id))
             return bid_id
         relays = max(1 if fb else 0, comb, 1)
         k = known(self.con, 1, bid, t)
@@ -581,11 +597,11 @@ class Ingest:
             return tw[0]
         ensure_frame(self.con, hexs, 1, self.tool, self.seen)
         new = self.con.execute("INSERT INTO fgb_bursts(t,band,bid,hex,ebn0,relays,fbins,comb,combined_only,single,"
-                               "selftest,f_hz,cn0,via,decode_mode,confirmed,decoy_or_gap_flag) "
-                               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               "selftest,f_hz,cn0,via,decode_mode,confirmed,decoy_or_gap_flag,rep_z,rep_z2,rep_lodds,rep_bursts) "
+                               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                (t, band, bid, hexs, ebn0 if ebn0 is not None else ebn0_any,
                                 relays, fb, comb, combined, single, selftest, f_hz, cn0, via,
-                                decode_mode, single, gap_flag)).lastrowid
+                                decode_mode, single, gap_flag, rep_z, rep_z2, rep_lodds, rep_bursts)).lastrowid
         if tw:      # the stored one was the wrong copy
             absorb(self.con, 1, tw[0], new)
         return new

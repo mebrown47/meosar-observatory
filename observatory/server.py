@@ -67,14 +67,34 @@ def estimates(con, bid=None):
     """Positions estimated from the relays (geoloc.py), {bid: {...}}: the ones with a position."""
     if con.execute("SELECT 1 FROM sqlite_master WHERE name='geoloc'").fetchone() is None:
         return {}
-    q = ("SELECT bid, quality, lat, lon, r95, bursts, fit, span_h, t_first, t_last, truth_km, computed FROM geoloc "
+    q = ("SELECT bid, quality, lat, lon, r95, r95_fit, bursts, fit, span_h, t_first, t_last, "
+         "score, alt_score, alt_lat, alt_lon, scale, truth_km, computed FROM geoloc "
          "WHERE quality IN ('good', 'rough')" + (" AND bid=?" if bid else ""))
     out = {}
     for r in con.execute(q, (bid,) if bid else ()):
-        out[r[0]] = {"quality": r[1], "lat": round(r[2], 4), "lon": round(r[3], 4), "r95": round(r[4], 1), "bursts": r[5],
-                     "fit": r[6], "span_h": round(r[7], 1), "t_first": r[8], "t_last": r[9],
-                     "truth_km": None if r[10] is None else round(r[10], 1), "computed": r[11]}
+        out[r[0]] = {
+            "quality": r[1], "lat": round(r[2], 4), "lon": round(r[3], 4),
+            "r95": round(r[4], 1), "r95_fit": None if r[5] is None else round(r[5], 1),
+            "bursts": r[6], "fit": r[7], "span_h": round(r[8], 1),
+            "t_first": r[9], "t_last": r[10],
+            "score": None if r[11] is None else round(r[11], 1),
+            "alt_score": None if r[12] is None else round(r[12], 1),
+            "alt_lat": None if r[13] is None else round(r[13], 4),
+            "alt_lon": None if r[14] is None else round(r[14], 4),
+            "scale": None if r[15] is None else round(r[15], 2),
+            "truth_km": None if r[16] is None else round(r[16], 1),
+            "computed": r[17],
+        }
     return out
+
+
+def stationfit_info(con):
+    """Latest passive station position calibration stored in meta['stationfit'], or None."""
+    try:
+        row = con.execute("SELECT value FROM meta WHERE key='stationfit'").fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+    except (sqlite3.OperationalError, ValueError, TypeError):
+        return None
 
 
 def positions(con, db_path, where):
@@ -255,7 +275,7 @@ def build_overview(db, hours, where=None):
             "beacons": beacons, "sgb": sgb, "activity": activity, "relays": dict(sorted(relays.items())),
             "bands": dict(bands), "rx": rx, "last_rollup": float(meta.get("last_run", 0)),
             "dec406": meta.get("dec406") == "yes", "satellites": build_sats(con, t0),
-            "positions": positions(con, db, where),
+            "positions": positions(con, db, where), "stationfit": stationfit_info(con),
         }
     finally:
         con.close()
@@ -273,14 +293,33 @@ def build_beacon(db, bid):
                        "f_hz": r[6], "detail": f"{r[8]} · relays {r[7]} dB", "lat": r[9], "lon": r[10],
                        "attr": sats.get(r[11])} for r in rows]
         else:
+            cols = {c[1] for c in con.execute("PRAGMA table_info(fgb_bursts)")}
+            has_rep = {"rep_z", "rep_z2", "rep_lodds", "rep_bursts"} <= cols
+            rep_sel = ", b.rep_z, b.rep_z2, b.rep_lodds, b.rep_bursts" if has_rep else ", NULL, NULL, NULL, NULL"
             rows = con.execute("SELECT b.t, b.band, b.hex, b.ebn0, b.relays, b.combined_only, b.f_hz, b.cn0, b.single, "
-                               "f.lat, f.lon, COALESCE(b.via, ''), b.id FROM fgb_bursts b LEFT JOIN frames f ON f.hex=b.hex "
+                               f"f.lat, f.lon, COALESCE(b.via, ''), b.id{rep_sel} FROM fgb_bursts b LEFT JOIN frames f ON f.hex=b.hex "
                                "WHERE b.bid=? ORDER BY b.t DESC LIMIT 1000", (bid,)).fetchall()
             sats = burst_sats(con, 1, [r[12] for r in rows])
+            def _fgb_detail(r):
+                via, single, cn0, rz, rz2, rlo, rb = r[11], r[8], r[7], r[13], r[14], r[15], r[16]
+                if via == "match":
+                    parts = ["matched to this beacon's frame"]
+                    if rz is not None:
+                        parts.append(f"z {rz:.1f}" + (f"/{rz2:.1f}" if rz2 is not None else ""))
+                    if rlo is not None:
+                        parts.append(f"lodds {rlo:.1f}")
+                    return " · ".join(parts)
+                if via == "repeat":
+                    parts = [f"decoded with its repeats" + (f" ({rb} bursts)" if rb else "")]
+                    if rz is not None:
+                        parts.append(f"z {rz:.1f}")
+                    if rlo is not None:
+                        parts.append(f"lodds {rlo:.1f}")
+                    return " · ".join(parts)
+                return ("strict" if single else "weak") + (f" · C/N0 {cn0:.1f}" if cn0 else "")
             bursts = [{"t": r[0], "band": r[1], "hex": r[2], "ebn0": r[3], "relays": r[4], "combined_only": r[5],
-                       "f_hz": r[6], "detail": {"match": "matched to this beacon's frame", "repeat": "decoded with its repeats"}.get(
-                           r[11], ("strict" if r[8] else "weak") + (f" · C/N0 {r[7]:.1f}" if r[7] else "")),
-                       "lat": r[9], "lon": r[10], "attr": sats.get(r[12])} for r in rows]
+                       "f_hz": r[6], "detail": _fgb_detail(r), "lat": r[9], "lon": r[10], "attr": sats.get(r[12]),
+                       "rep_z": r[13], "rep_z2": r[14], "rep_lodds": r[15], "rep_bursts": r[16]} for r in rows]
         if not bursts:
             return {"id": bid, "bursts": []}
         # The latest frame's fields; a beacon that updates its position (or an orbitography
@@ -363,6 +402,7 @@ def build_coverage(db, hours, where):
     hours = int(hours or 24)
     con = connect_ro(db)
     try:
+        sf = stationfit_info(con)
         if con.execute("SELECT 1 FROM sqlite_master WHERE name='cov_hourly'").fetchone() is None:
             rows, first, sar = [], None, set()
         else:
@@ -429,7 +469,7 @@ def build_coverage(db, hours, where):
             "min_cell": COV_MIN_CELL, "cells": out_cells, "horizon": horizon, "ref_rate": ref,
             "totals": {"exp": sum(c["exp"] for c in out_cells), "heard": sum(c["heard"] for c in out_cells)},
             "track": {"back_s": TRACK_BACK_S, "ahead_s": TRACK_AHEAD_S, "step_s": TRACK_STEP_S},
-            "sats": sats, "station": where is not None, "tles": bool(tles and tles.snaps)}
+            "sats": sats, "station": where is not None, "tles": bool(tles and tles.snaps), "stationfit": sf}
 
 
 STATIC_TYPES = {".js": "text/javascript", ".json": "application/json", ".jpg": "image/jpeg", ".css": "text/css",

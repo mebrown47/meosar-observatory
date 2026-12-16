@@ -283,6 +283,9 @@ function draw() {
   // The selected beacon's latest attributed burst: where its satellites were, linked beacon ->
   // satellite -> station.
   const sb = selected && D.items.find(b => b.id === selected), links = [];
+  if (sb && sb.est && sb.est.quality === "rough" && sb.est.alt_lat != null && sb.est.alt_lon != null) {
+    items.push({id: "alt:" + sb.id, lat: sb.est.alt_lat, lon: sb.est.alt_lon, color: "#d29922", size: 10, shape: SHAPE.diamond, data: null});
+  }
   if (sb && sb.lat != null && sb.relay) for (const r of sb.relay.sats) {
     items.push({id: "sat:" + r.sat, lat: r.lat, lon: r.lon, color: RELAY_COLOR, size: 8, shape: SHAPE.square, data: null});
     links.push({from: {lat: sb.lat, lon: sb.lon}, to: r});
@@ -352,6 +355,11 @@ function list() {
 
 function select(id, fly) {
   if (id === "station") { globe.flyTo(D.station.lat, D.station.lon); return; }
+  if (id && id.startsWith("alt:")) {
+    const b = D.items.find(x => x.id === id.slice(4));
+    if (b && b.est && b.est.alt_lat != null) globe.flyTo(b.est.alt_lat, b.est.alt_lon, Math.min(globe.view.dist, 1.8));
+    return;
+  }
   if (id && id.startsWith("sat:")) { satDetail(id.slice(4)); return; }
   if (id && id.startsWith("leosat:")) { leoSatDetail(id.slice(7)); return; }
   selected = id;
@@ -409,7 +417,11 @@ function detail() {
       (b.est.truth_km != null ? ` · ${kmFmt(b.est.truth_km)} km from GPS` : "") +
       (b.est.mirror_lat != null ? ` · mirror ${fmtPos(b.est.mirror_lat, b.est.mirror_lon)}` : "")
     : (b.estimated ? "" : `${fmtPos(b.est.lat, b.est.lon)} ±${kmFmt(b.est.r95)} km · `) +
-      `from the relays: ${b.est.fit} of ${b.est.bursts} bursts fit over ${b.est.span_h} h${b.est.quality === "rough" ? " · rough, many bursts disagree" : ""}` +
+      `from the relays: ${b.est.fit} of ${b.est.bursts} bursts fit over ${b.est.span_h} h` +
+      (b.est.r95_fit != null && b.est.r95_fit < b.est.r95 - 0.2 ? ` (fit ±${kmFmt(b.est.r95_fit)} km)` : "") +
+      (b.est.scale != null ? ` · χ²×${b.est.scale.toFixed(2)}` : "") +
+      (b.est.quality === "rough" ? " · rough, many bursts disagree" +
+        (b.est.alt_lat != null ? ` · alt ${fmtPos(b.est.alt_lat, b.est.alt_lon)}` : "") : "") +
       (b.est.truth_km != null ? ` · ${kmFmt(b.est.truth_km)} km from its own position` +
         (!b.estimated && coarse(b.lat, b.lon) ? " (a coarse one, to 0.5°)" : "") : "")) : "";
   const rows = [
@@ -463,6 +475,7 @@ function labels() {
   if (D.station) put(D.station.lat, D.station.lon, STATION || "station", "st");
   const s = selected && shown.find(b => b.id === selected);
   if (s && s.relay) for (const r of s.relay.sats) put(r.lat, r.lon, r.sat, "rel");
+  if (s && s.est && s.est.quality === "rough" && s.est.alt_lat != null) put(s.est.alt_lat, s.est.alt_lon, "alt candidate", "rel");
   if (s) put(s.lat, s.lon, (s.estimated ? "≈ " : "") + (s.gen === 2 ? nameOf(s) : (s.ident || s.id)), "sel");
   for (let i = n; i < pool.length; i++) pool[i].hidden = true;
 }

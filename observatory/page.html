@@ -326,8 +326,12 @@ async function detail(id) {
     (L.fields && L.fields.length ? `<div class="mono fields">${L.fields.map(esc).join("\n")}</div>` : `<div>${esc(L.protocol || "")}</div>`) +
     (L.lat != null ? `<div style="margin:4px 0 8px">${pos(L)} · <a href="globe?beacon=${encodeURIComponent(id)}">on the globe, with the satellites that relayed it</a></div>` : "");
   const E = d.est;
-  if (E) h += `<div style="margin:4px 0 8px">Estimated from the relays: ${estPos(E)} <span class="dim">· ${E.fit} of ${E.bursts} bursts fit, ` +
-    `${ts(E.t_first)} to ${ts(E.t_last)} UTC` + (E.truth_km != null ? ` · ${kmFmt(E.truth_km)} km from the position in its frames` +
+  if (E) h += `<div style="margin:4px 0 8px">Estimated from the relays: ${estPos(E)} <span class="dim">· ${E.fit} of ${E.bursts} bursts fit` +
+    (E.r95_fit != null && E.r95_fit < E.r95 - 0.2 ? ` (fit ±${kmFmt(E.r95_fit)} km)` : "") +
+    (E.scale != null ? ` · χ²×${E.scale.toFixed(2)}` : "") +
+    `, ${ts(E.t_first)} to ${ts(E.t_last)} UTC` +
+    (E.quality === "rough" && E.alt_lat != null ? ` · alt ${Math.abs(E.alt_lat).toFixed(2)}°${E.alt_lat >= 0 ? "N" : "S"} ${Math.abs(E.alt_lon).toFixed(2)}°${E.alt_lon >= 0 ? "E" : "W"}` : "") +
+    (E.truth_km != null ? ` · ${kmFmt(E.truth_km)} km from the position in its frames` +
       (L.lat != null && coarse(L.lat, L.lon) ? " (a coarse one, to 0.5°)" : "") : "") + `</span>` +
     (L.lat == null ? ` · <a href="globe?beacon=${encodeURIComponent(id)}">on the globe</a>` : "") + `</div>`;
   const anyPos = d.bursts.some(b => b.lat != null);

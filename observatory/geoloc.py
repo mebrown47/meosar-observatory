@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import glob
 import itertools
+import json
 import math
 import os
 import sqlite3
@@ -456,6 +457,33 @@ def update(db, tle_dir, st_ll, budget, verbose=False):
         if verbose:
             print(f"geoloc: {bid}: {r['quality']}" + (f" {r['lat']:.3f},{r['lon']:.3f} +-{r['r95']:.1f} km, "
                   f"{r['fit']}/{r['bursts']} fit, {r['secs']:.0f} s" if "lat" in r else ""), flush=True)
+    con.commit()
+    try:
+        import stationfit as SF
+        sf_gen = "2"
+        sf = SF.fit_station(con, tles, gen="2", where=st_ll)
+        if sf is None:
+            sf_gen = "all"
+            sf = SF.fit_station(con, tles, gen="all", where=st_ll)
+        if sf is not None:
+            w = sf.get("where") or {}
+            payload = {
+                "lat": round(sf["lat"], 4), "lon": round(sf["lon"], 4),
+                "offset_km": None if w.get("offset_km") is None else round(w["offset_km"], 2),
+                "timing_mad_us": round(sf["timing_mad_us"], 1),
+                "freq_mad_hz": round(sf["freq_mad_hz"], 2),
+                "bursts": sf["bursts"], "copies": sf["copies"], "gen": sf_gen,
+                "computed": int(time.time()),
+            }
+            con.execute("INSERT INTO meta(key,value) VALUES('stationfit',?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(payload),))
+            con.commit()
+            if verbose:
+                print(f"geoloc: stationfit (gen={sf_gen}, {sf['bursts']} bursts): "
+                      f"offset {payload['offset_km']} km, MAD {payload['timing_mad_us']} us / {payload['freq_mad_hz']} Hz")
+    except Exception as e:  # noqa: calibration is advisory, never fail geoloc update
+        if verbose:
+            print(f"geoloc: stationfit skipped: {e}", file=sys.stderr)
     con.close()
     left = len(bids) - sum(done.values())
     print(f"geoloc: {sum(done.values())} beacon(s) estimated" + "".join(f", {v} {k}" for k, v in sorted(done.items())) +

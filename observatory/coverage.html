@@ -222,11 +222,15 @@ function draw() {
 const card = (k, v, sub) => `<div class="card"><div class="k">${k}</div><div class="v">${v}${sub ? ` <small>${sub}</small>` : ""}</div></div>`;
 function side() {
   const d = D, T = d.totals, shown = d.cells.filter(c => c.exp >= d.min_cell).length, up = d.sats.filter(x => x.now && x.now.el >= d.min_el);
+  const sf = d.stationfit;
+  const sfCard = sf ? `<div class="card" title="Passive station check from ${sf.bursts} ${sf.gen === "2" ? "SGB" : "MEOSAR"} bursts (${sf.copies} copies): fitted ${sf.lat}°, ${sf.lon}°">` +
+    `<div class="k">Station check</div><div class="v">${sf.offset_km != null ? sf.offset_km.toFixed(1) + " km" : "—"} ` +
+    `<small>${sf.timing_mad_us} µs · ${sf.freq_mad_hz} Hz (${sf.bursts} ${sf.gen === "2" ? "SGB" : "bursts"})</small></div></div>` : "";
   $("cards").innerHTML =
     card("Copies heard", fmt(T.heard), T.exp ? `of ${fmt(T.exp)} expected · ${pct(T.heard / T.exp)}` : "") +
     card("Sky cells", shown, "with enough copies") +
     card("SAR satellites up", up.length, `above ${d.min_el}° now`) +
-    card("Data since", d.first_data ? new Date(d.first_data * 1000).toISOString().slice(0, 10) : "—", "");
+    (sfCard || card("Data since", d.first_data ? new Date(d.first_data * 1000).toISOString().slice(0, 10) : "—", ""));
   const L = d.sats;
   $("sathint").textContent = "in the station's sky now or within the tracks' span · hear rate in this window";
   if (!L.length) { $("sats").innerHTML = `<p class="dim">None to show.</p>`; return; }
