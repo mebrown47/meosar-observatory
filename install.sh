@@ -133,7 +133,7 @@ info "Preflight"
 [ "$(id -u)" -ne 0 ] || die "run as your normal user, not root — it uses sudo when it needs to"
 have systemctl || die "systemd is required"
 have sudo || die "sudo is required"
-if [ "$DRY_RUN" -eq 0 ]; then sudo -v || die "sudo failed"; fi
+if [ "$DRY_RUN" -eq 0 ]; then sudo -n true 2>/dev/null || sudo -v || die "sudo failed"; fi
 RUN_USER="$(id -un)"
 ok "user: $RUN_USER   arch: $(uname -m)   $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-unknown OS}")"
 
