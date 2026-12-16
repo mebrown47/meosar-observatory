@@ -70,6 +70,8 @@ static int bch_chase(const bch_t *c, const double *llr, int L, uint8_t *out, dou
 		rel[i] = fabs(llr[i]);
 		if (hard[i]) s0 ^= c->pos_rem[i];
 	}
+	if (L < 0) L = 0;
+	if (L > 16) L = 16;
 	if (L > n) L = n;
 	int weak[16];
 	// L least reliable positions (simple selection)

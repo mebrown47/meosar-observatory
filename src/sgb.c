@@ -119,6 +119,7 @@ int sgb_chase(const double *llr, int L, uint8_t *out, double *cost_out) {
 	syndromes(hard, s0);
 	int weak[16];
 	uint8_t taken[250] = {0};
+	if (L < 0) L = 0;
 	if (L > 16) L = 16;
 	for (int j = 0; j < L; j++) {
 		int bi = -1;

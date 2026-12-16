@@ -87,25 +87,100 @@ def ecef_grid(lat, lon):
     return xyz, up
 
 
-def make_perms(copy_bands, sat_bands):
-    """Every assignment of copies to distinct satellites of their own band: (P, n) satellite
-    indices, built band by band (far fewer than all permutations of all satellites)."""
+# Physical pairwise pruning margins (generous vs LOOSE sigma=15 Hz / 0.15 ms so any assignment
+# that could achieve chi2 < CAP anywhere on Earth is strictly preserved).
+PRUNE_EPS_F = 250.0  # Hz
+PRUNE_EPS_T = 2.0    # ms
+RE_MAX_KM = 6391.0   # WGS-84 equatorial radius + ~13 km aircraft altitude
+RE_MIN_KM = 6356.7   # WGS-84 polar radius
+
+
+def _sat_pair_bounds(R, V, f_nom):
+    """Exact per-pair uplink Doppler (Hz) and delay (ms) difference bounds over all Earth points
+    with el >= 0 deg, returning (df_lo, df_hi, dt_lo, dt_hi) each of shape (S, S)."""
+    rs = np.linalg.norm(R, axis=-1)                                  # S
+    r_hat = R / rs[:, None]
+    r_min = np.maximum(rs - RE_MAX_KM, 0.0)
+    r_max = np.sqrt(np.maximum(rs ** 2 - RE_MIN_KM ** 2, 0.0))
+    t_min = r_min / C * 1e3
+    t_max = r_max / C * 1e3
+    d_sat = np.linalg.norm(R[:, None, :] - R[None, :, :], axis=-1) / C * 1e3  # S,S triangle bound
+    dt_lo = np.maximum(t_min[:, None] - t_max[None, :], -d_sat) - PRUNE_EPS_T
+    dt_hi = np.minimum(t_max[:, None] - t_min[None, :], d_sat) + PRUNE_EPS_T
+
+    sin_a = np.minimum(RE_MAX_KM / rs, 1.0)
+    cos_a = np.sqrt(np.maximum(1.0 - sin_a ** 2, 0.0))
+    vr = np.einsum("sk,sk->s", V, r_hat)
+    vt = np.linalg.norm(V - vr[:, None] * r_hat, axis=-1)
+    rr_min = np.minimum(vr, vr * cos_a) - vt * sin_a
+    rr_max = np.maximum(vr, vr * cos_a) + vt * sin_a
+    d_min = -f_nom * rr_max / C
+    d_max = -f_nom * rr_min / C
+    df_lo = (d_min[:, None] - d_max[None, :]) - PRUNE_EPS_F
+    df_hi = (d_max[:, None] - d_min[None, :]) + PRUNE_EPS_F
+    return df_lo, df_hi, dt_lo, dt_hi
+
+
+def make_perms(copy_bands, sat_bands, f=None, dt=None, T=None, dop_dn=None, del_dn=None,
+               R=None, V=None, f_nom=None):
+    """Assignments of copies to distinct satellites of their own band: (P, n) int16 indices.
+    When copy/satellite observables are provided, prunes impossible assignments incrementally using
+    exact beacon-frequency-independent pairwise uplink Doppler and delay bounds."""
     n = len(copy_bands)
-    parts = []
-    for band in sorted(set(copy_bands)):
-        ks = [k for k in range(n) if copy_bands[k] == band]
-        ss = [j for j, b in enumerate(sat_bands) if b == band]
-        if len(ss) < len(ks):
+    for band in set(copy_bands):
+        if sum(1 for b in sat_bands if b == band) < sum(1 for b in copy_bands if b == band):
             return None
-        parts.append((ks, list(itertools.permutations(ss, len(ks)))))
+    if f is None or R is None or n < 2:
+        parts = []
+        for band in sorted(set(copy_bands)):
+            ks = [k for k in range(n) if copy_bands[k] == band]
+            ss = [j for j, b in enumerate(sat_bands) if b == band]
+            parts.append((ks, list(itertools.permutations(ss, len(ks)))))
+        out = []
+        for combo in itertools.product(*[p[1] for p in parts]):
+            row = [0] * n
+            for (ks, _), sel in zip(parts, combo):
+                for k, j in zip(ks, sel):
+                    row[k] = j
+            out.append(row)
+        return np.array(out, dtype=np.int16)
+
+    df_lo, df_hi, dt_lo, dt_hi = _sat_pair_bounds(R, V, f_nom)
+    uf = f[:, None] - T[None, :] - dop_dn[None, :]                   # n,S
+    ut = dt[:, None] - del_dn[None, :]                               # n,S
+    cands = [[j for j, b in enumerate(sat_bands) if b == copy_bands[k]] for k in range(n)]
     out = []
-    for combo in itertools.product(*[p[1] for p in parts]):
-        row = [0] * n
-        for (ks, _), sel in zip(parts, combo):
-            for k, j in zip(ks, sel):
-                row[k] = j
-        out.append(row)
-    return np.array(out, dtype=np.int16)
+    cur = [0] * n
+    used = set()
+
+    def bt(k):
+        if k == n:
+            out.append(cur.copy())
+            return
+        uf_k = uf[k]
+        ut_k = ut[k]
+        for s in cands[k]:
+            if s in used:
+                continue
+            ok = True
+            for j in range(k):
+                sj = cur[j]
+                df = uf[j, sj] - uf_k[s]
+                if df < df_lo[sj, s] or df > df_hi[sj, s]:
+                    ok = False
+                    break
+                d_t = ut[j, sj] - ut_k[s]
+                if d_t < dt_lo[sj, s] or d_t > dt_hi[sj, s]:
+                    ok = False
+                    break
+            if ok:
+                cur[k] = s
+                used.add(s)
+                bt(k + 1)
+                used.remove(s)
+
+    bt(0)
+    return np.array(out, dtype=np.int16).reshape(-1, n)
 
 
 def prepare(bursts, tles, station):
@@ -125,19 +200,27 @@ def prepare(bursts, tles, station):
                 if el < SA.MIN_EL:
                     continue
                 R.append(r); V.append(v); dn.append((label, -f_dn * rr_dn / C, r_dn / C * 1e3, band))
-        perms = make_perms(b["bands"], [d[3] for d in dn])
-        if perms is None or not len(perms):
+        if not dn:
             continue
-        out.append({**b, "R": np.array(R), "V": np.array(V), "labels": [d[0] for d in dn],
-                    "dop_dn": np.array([d[1] for d in dn]), "del_dn": np.array([d[2] for d in dn]),
-                    "T": np.array([SA.T_XLATE[d[3]] for d in dn]), "sat_bands": [d[3] for d in dn], "perms": perms})
+        R_arr, V_arr = np.array(R), np.array(V)
+        dop_dn = np.array([d[1] for d in dn])
+        del_dn = np.array([d[2] for d in dn])
+        T_arr = np.array([SA.T_XLATE[d[3]] for d in dn])
+        sat_bands = [d[3] for d in dn]
+        perms = make_perms(b["bands"], sat_bands, b["f"], b["dt"], T_arr, dop_dn, del_dn,
+                           R_arr, V_arr, SA.F_NOM[b["gen"]])
+        if perms is None:
+            continue
+        out.append({**b, "R": R_arr, "V": V_arr, "labels": [d[0] for d in dn],
+                    "dop_dn": dop_dn, "del_dn": del_dn,
+                    "T": T_arr, "sat_bands": sat_bands, "perms": perms})
     return out
 
 
 def burst_chi(b, xyz, up, want_perm=False, model=LOOSE):
     """Best-assignment chi2 of burst b at each trial position (G,)."""
     d = b["R"][None, :, :] - xyz[:, None, :]                         # G,S,3
-    r_up = np.linalg.norm(d, axis=-1)                                # G,S
+    r_up = np.maximum(np.linalg.norm(d, axis=-1), 1e-6)              # G,S
     rr_up = np.einsum("gsk,sk->gs", d, b["V"]) / r_up
     el_ok = np.einsum("gsk,gk->gs", d, up) / r_up >= math.sin(math.radians(MIN_EL_BC))
     F = SA.F_NOM[b["gen"]]
@@ -194,8 +277,10 @@ def strongest(prep, m=3):
             continue
         keep = np.sort(np.argsort(-b["eb"])[:m])
         bands = [b["bands"][k] for k in keep]
+        perms = make_perms(bands, b["sat_bands"], b["f"][keep], b["dt"][keep],
+                           b["T"], b["dop_dn"], b["del_dn"], b["R"], b["V"], SA.F_NOM[b["gen"]])
         out.append({**b, "f": b["f"][keep], "dt": b["dt"][keep], "eb": b["eb"][keep], "bands": bands,
-                    "perms": make_perms(bands, b["sat_bands"])})
+                    "perms": perms})
     return out
 
 

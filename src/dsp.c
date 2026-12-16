@@ -39,14 +39,22 @@ float *fir_lowpass(int ntaps, double cutoff_hz, double fs, double beta) {
 
 size_t channelise(const cf_t *x, size_t n, double f_hz, double fs, int D, double bw_hz,
                   long long n0, cf_t *out) {
+	if (!n) return 0;
 	int ntaps = 8 * D + 1, c = (ntaps - 1) / 2;
 	float *h = fir_lowpass(ntaps, bw_hz / 2, fs, 8.0);
 	cf_t *m = malloc(sizeof(cf_t) * n);
 	double w = -2 * M_PI * f_hz / fs;
-	// mixer: exact phase per sample (double), referenced to n0
+	// rotating phasor in double, renormalised every 1024 samples (exact phase recomputed)
+	double ph0 = fmod(w * (double)n0, 2 * M_PI);
+	double complex rot = cos(ph0) + sin(ph0) * I;
+	double complex step = cos(w) + sin(w) * I;
 	for (size_t i = 0; i < n; i++) {
-		double ph = fmod(w * (double)((long long)i + n0), 2 * M_PI);
-		m[i] = x[i] * (float)cos(ph) + x[i] * (float)sin(ph) * I;
+		m[i] = x[i] * (cf_t)rot;
+		rot *= step;
+		if (((i + 1) & 1023) == 0) {
+			double ph = fmod(w * (double)((long long)(i + 1) + n0), 2 * M_PI);
+			rot = cos(ph) + sin(ph) * I;
+		}
 	}
 	size_t nout = (n + (size_t)D - 1) / (size_t)D;
 	for (size_t k = 0; k < nout; k++) {

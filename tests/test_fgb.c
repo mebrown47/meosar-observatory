@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "dsp.h"
 #include "fgb.h"
 
 static double gauss(void) {
@@ -22,6 +23,41 @@ int main(void) {
 	fgb_hex(bits, n, out);
 	printf("rebuild %s -> %s %s\n", h, out, strcmp(h, out) ? "FAIL" : "ok");
 	fails += strcmp(h, out) != 0;
+	// Bounds check: out-of-range L values must clamp safely without stack overflow or UB.
+	{
+		double clean[FGB_BITS];
+		for (int i = 0; i < FGB_BITS; i++) clean[i] = bits[i] ? 5.0 : -5.0;
+		fgb_frame_t f;
+		fgb_decode_soft(clean, -1, &f);
+		if (!f.ok || memcmp(f.bits + 24, bits + 24, 82)) { printf("L=-1 clamp FAIL\n"); fails++; }
+		fgb_decode_soft(clean, 20, &f);
+		if (!f.ok || memcmp(f.bits + 24, bits + 24, 82)) { printf("L=20 clamp FAIL\n"); fails++; }
+		printf("L clamp (-1, 20): %s\n", fails ? "FAIL" : "ok");
+	}
+	// Channeliser rotating-phasor check: pure tone at f_hz with non-zero n0 mixes to DC (+1+0j)
+	// across multiple 1024-sample renormalisation boundaries.
+	{
+		const size_t ns = 6000;
+		const double fs = 125000.0, f_hz = 17321.5;
+		const long long n0 = 1234567;
+		const int D = 6;
+		cf_t *in = malloc(sizeof(cf_t) * ns);
+		cf_t *y = malloc(sizeof(cf_t) * ((ns + D - 1) / D));
+		for (size_t i = 0; i < ns; i++) {
+			double ph = 2 * M_PI * f_hz * (double)((long long)i + n0) / fs;
+			in[i] = (float)cos(ph) + (float)sin(ph) * I;
+		}
+		size_t nout = channelise(in, ns, f_hz, fs, D, 8000.0, n0, y);
+		double max_err = 0.0;
+		for (size_t k = 16; k + 16 < nout; k++) {
+			double err = hypot(crealf(y[k]) - 1.0, cimagf(y[k]));
+			if (err > max_err) max_err = err;
+		}
+		int ch_ok = nout == (ns + D - 1) / D && max_err < 1e-5;
+		printf("channelise phasor max_err %.2e: %s\n", max_err, ch_ok ? "ok" : "FAIL");
+		fails += !ch_ok;
+		free(in); free(y);
+	}
 	srand(7);
 	for (int eb = 1; eb <= 4; eb++) {
 		double sig = sqrt(1 / (2 * pow(10, eb / 10.0)));

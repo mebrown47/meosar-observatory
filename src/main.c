@@ -412,7 +412,7 @@ int main(int argc, char **argv) {
 		case 2: dur = atof(optarg); break;
 		case 3: bands_s = optarg; break;
 		case 4: thr = atof(optarg); break;
-		case 5: L = atoi(optarg); break;
+		case 5: L = atoi(optarg); if (L < 0 || L > 16) { fprintf(stderr, "--L must be in 0..16\n"); return 1; } break;
 		case 6: combine = 0; break;
 		case 7: with_llr = 0; break;
 		case 8: do_sgb = 0; break;
@@ -429,7 +429,7 @@ int main(int argc, char **argv) {
 		case 19: leosar_archive = optarg; break;
 		case 20: leosar_freq = atof(optarg); break;
 		case 21: leosar_dc_notch = atof(optarg); break;
-		case 22: leosar_chase = atoi(optarg); break;
+		case 22: leosar_chase = atoi(optarg); if (leosar_chase < 0 || leosar_chase > 16) { fprintf(stderr, "--leosar-chase must be in 0..16\n"); return 1; } break;
 		case 'V': printf("meosar-rx %s\n", MEOSAR_VERSION); return 0;
 		default: usage(); return o == 'h' ? 0 : 1;
 		}
