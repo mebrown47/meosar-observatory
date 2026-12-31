@@ -128,6 +128,7 @@ import {Globe} from './static/globe.js';
 
 const STATION = "__STATION__";
 const HAS_LEOSAR = "__HAS_LEOSAR__" === "1";
+const HAS_ENRICH = "__ENRICH__" === "1";
 if (HAS_LEOSAR) { document.getElementById("nav-leosar").style.display = ""; document.getElementById("nav-meosar").textContent = "MEOSAR"; }
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -442,19 +443,49 @@ function detail() {
     ["First heard", ts(b.first)], ["Last heard", `${ts(b.last)} (${age(b.last)} ago)`],
     ...(rel ? [["Relayed by", rel]] : []),
   ];
+  const hasAir = !!(C.icao24 || C.tail), hasWx = !!(C.airport || b.lat != null);
+  const enrBtn = (HAS_ENRICH && (hasAir || hasWx))
+    ? `<button type="button" class="chip" id="selenr" style="border-color:var(--accent);color:var(--fg);background:#14273b">${hasAir && hasWx ? "Look up airframe & weather" : hasAir ? "Look up airframe" : "Look up METAR"}</button>`
+    : "";
   const extLinks = (C.links || []).map(l => `<a class="chip" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join("");
   $("sel").innerHTML = `<h2><i style="display:inline-block;width:10px;height:10px;border-radius:${b.gen === 2 ? "1px" : "50%"};background:${colorOf(b)}"></i>` +
     `<span style="font-family:ui-monospace,monospace">${esc(nameOf(b))}</span><button type="button" class="x" id="selx" title="Close">×</button></h2>` +
     `<dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${k === "Position" ? v : esc(v)}</dd>`).join("")}</dl>` +
+    `<div id="selenrOut" style="margin:6px 0;font-size:12px"></div>` +
     (b.fields && b.fields.length ? `<div class="fields">${b.fields.map(esc).join("\n")}</div>` : "") +
     `<div class="acts">${b.lat != null ? '<button type="button" class="chip" id="selc">Center on globe</button>' : ""}` +
     (b.track.length > 1 ? '<button type="button" class="chip" id="selt">Fit track</button>' : "") +
     (hasMeo ? `<a class="chip" href="./?beacon=${encodeURIComponent(b.id)}">MEOSAR bursts</a>` : "") +
     (hasLeo ? `<a class="chip" href="leosar?beacon=${encodeURIComponent(b.id)}">LEOSAR detail</a>` : "") +
-    extLinks + `</div>`;
+    enrBtn + extLinks + `</div>`;
   $("selx").onclick = () => select(null);
   if ($("selc")) $("selc").onclick = () => globe.flyTo(b.lat, b.lon, Math.min(globe.view.dist, 1.6));
   if ($("selt")) $("selt").onclick = () => globe.fit(b.track.map(p => ({lat: p[1], lon: p[2]})));
+  if ($("selenr")) {
+    const q = new URLSearchParams();
+    if (C.icao24) q.set("icao24", C.icao24);
+    if (C.tail) q.set("tail", C.tail);
+    if (C.airport?.code) q.set("apt", C.airport.code);
+    if (b.lat != null && b.lon != null) { q.set("lat", String(b.lat)); q.set("lon", String(b.lon)); }
+    const runEnr = async (cacheOnly) => {
+      const btn = $("selenr"), out = $("selenrOut");
+      if (!btn || !out) return;
+      if (!cacheOnly) { btn.disabled = true; btn.textContent = "Looking up…"; }
+      try {
+        const r = await (await fetch("api/enrich?" + q.toString() + (cacheOnly ? "&cache_only=1" : ""), {cache: "no-store"})).json();
+        const lines = [];
+        if (r.photo && r.photo.found) lines.push(`<a href="${esc(r.photo.link)}" target="_blank" rel="noopener"><img src="${esc(r.photo.thumb)}" style="width:100%;max-width:220px;border-radius:6px;border:1px solid var(--line);margin-bottom:4px" alt="Aircraft"></a>`);
+        if (r.aircraft) lines.push(r.aircraft.found ? `<b>Airframe:</b> ${esc([r.aircraft.manufacturer, r.aircraft.model, r.aircraft.icao_type ? "(" + r.aircraft.icao_type + ")" : ""].filter(Boolean).join(" "))}` : `<span style="color:var(--dim)">Airframe not listed in hexdb.io</span>`);
+        if (r.metar) lines.push(r.metar.found ? `<b>METAR ${esc(r.metar.station)}:</b> ${esc(r.metar.flt_cat)} · ${esc(r.metar.raw)}` : `<span style="color:var(--dim)">No recent METAR nearby</span>`);
+        if (lines.length) out.innerHTML = `<div style="background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:7px 9px;display:flex;flex-direction:column;gap:4px">${lines.map(x => `<div>${x}</div>`).join("")}</div>`;
+        if (!cacheOnly) btn.style.display = "none";
+      } catch (e) {
+        if (!cacheOnly) { btn.disabled = false; btn.textContent = "Lookup failed"; }
+      }
+    };
+    $("selenr").onclick = () => runEnr(false);
+    runEnr(true);
+  }
 }
 
 // Labels: the selected beacon and the station always; others when few enough or zoomed in.

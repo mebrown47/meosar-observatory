@@ -107,6 +107,68 @@ def icao24_to_n_number(icao_hex):
     return f"N{d1}{d2}{d3}{d4}{d5}"
 
 
+def n_number_to_icao24(tail):
+    """Exact inverse FAA mapping from US N-number (N1..N99999) to 6-hex ICAO 24-bit address."""
+    if not tail:
+        return None
+    s = str(tail).strip().upper()
+    if len(s) < 2 or len(s) > 6 or s[0] != "N" or s[1] not in "123456789":
+        return None
+    rest = s[1:]
+    off = (int(rest[0]) - 1) * 101711
+    tail_s = rest[1:]
+    if not tail_s:
+        return f"{0xA00001 + off:06X}"
+
+    def _suffix_off(suf):
+        if len(suf) == 1:
+            idx = _N_ALPHA.find(suf)
+            return None if idx < 0 else idx * 25
+        if len(suf) == 2:
+            i1, i2 = _N_ALPHA.find(suf[0]), _N_ALPHA.find(suf[1])
+            return None if (i1 < 0 or i2 < 0) else i1 * 25 + 1 + i2
+        return None
+
+    off += 1
+    if not tail_s[0].isdigit():
+        so = _suffix_off(tail_s)
+        return None if so is None else f"{0xA00001 + off + so:06X}"
+    off += 600 + int(tail_s[0]) * 10111
+    tail_s = tail_s[1:]
+    if not tail_s:
+        return f"{0xA00001 + off:06X}"
+
+    off += 1
+    if not tail_s[0].isdigit():
+        so = _suffix_off(tail_s)
+        return None if so is None else f"{0xA00001 + off + so:06X}"
+    off += 600 + int(tail_s[0]) * 951
+    tail_s = tail_s[1:]
+    if not tail_s:
+        return f"{0xA00001 + off:06X}"
+
+    off += 1
+    if not tail_s[0].isdigit():
+        so = _suffix_off(tail_s)
+        return None if so is None else f"{0xA00001 + off + so:06X}"
+    off += 600 + int(tail_s[0]) * 35
+    tail_s = tail_s[1:]
+    if not tail_s:
+        return f"{0xA00001 + off:06X}"
+
+    if len(tail_s) != 1:
+        return None
+    off += 1
+    if tail_s[0].isdigit():
+        off += 24 + int(tail_s[0])
+    else:
+        idx = _N_ALPHA.find(tail_s[0])
+        if idx < 0:
+            return None
+        off += idx
+    return f"{0xA00001 + off:06X}"
+
+
 def baudot_from_fgb_hex(hexs):
     """Extract Baudot registration (Aviation User) or MMSI/callsign (Maritime User) from FGB hex."""
     if not hexs or len(hexs) not in (22, 28, 30, 36):
@@ -317,11 +379,15 @@ def extract_ids(fields=None, ident="", btype="", country=None, tac=None, hexs=""
         if not callsign and "callsign" in bd:
             callsign = bd["callsign"]
 
-    # Resolve US N-number algorithmically offline from ICAO 24-bit hex
+    # Resolve US N-number <-> ICAO 24-bit hex offline in both directions
     if icao24 and not tail:
         nnum = icao24_to_n_number(icao24)
         if nnum:
             tail, tail_source = nnum, "icao24"
+    elif tail and not icao24:
+        hx = n_number_to_icao24(tail)
+        if hx:
+            icao24 = hx
 
     # Extract TAC number
     tac_num = int(tac) if tac is not None else None

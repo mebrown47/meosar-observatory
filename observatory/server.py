@@ -32,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import context
+import enrich
 import leosar_api
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -512,6 +513,7 @@ STATIC_TYPES = {".js": "text/javascript", ".json": "application/json", ".jpg": "
 class Handler(BaseHTTPRequestHandler):
     db_path = DB_PATH
     leosar_db = ""
+    enrich_db = ""
     station = ""
     where = None
     server_version = "meosar-observatory"
@@ -545,8 +547,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in ("/", "/index.html", "/leosar", "/globe", "/coverage"):
             name = {"/leosar": "leosar.html", "/globe": "globe.html", "/coverage": "coverage.html"}.get(u.path, "page.html")
             has_leo = "1" if self.leosar_db else "0"
+            has_enr = "1" if self.enrich_db else "0"
             with open(os.path.join(HERE, name), encoding="utf-8") as f:
-                html = f.read().replace("__STATION__", self.station).replace("__HAS_LEOSAR__", has_leo)
+                html = f.read().replace("__STATION__", self.station).replace("__HAS_LEOSAR__", has_leo).replace("__ENRICH__", has_enr)
                 self._send(200, html, "text/html; charset=utf-8")
         elif u.path.startswith("/static/"):
             root = os.path.join(HERE, "static")
@@ -575,6 +578,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(build_overview, self.db_path, arg("hours"), self.where)
         elif u.path == "/api/beacon":
             self._json(build_beacon, self.db_path, arg("id"), self.where)
+        elif u.path == "/api/enrich":
+            if not self.enrich_db:
+                self._send(200, json.dumps({"disabled": True}), "application/json")
+            else:
+                self._json(enrich.enrich, self.enrich_db, arg("icao24"), arg("tail"), arg("apt"),
+                           arg("lat"), arg("lon"), arg("cache_only") == "1")
         elif u.path == "/api/leosar/overview":
             if not self.leosar_db:
                 self._send(404, json.dumps({"error": "leosar not configured"}), "application/json")
@@ -607,6 +616,7 @@ def main():
     ap = argparse.ArgumentParser(description="MEOSAR Observatory server")
     ap.add_argument("--db", default=DB_PATH)
     ap.add_argument("--leosar-db", default="", help="optional LEOSAR SQLite database (enables LEOSAR tab, unified globe & coverage)")
+    ap.add_argument("--no-enrich", action="store_true", help="disable on-demand public airframe/METAR lookups")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--station", default="", help="station name for the page header")
@@ -614,6 +624,7 @@ def main():
     a = ap.parse_args()
     Handler.db_path = a.db
     Handler.leosar_db = a.leosar_db.strip()
+    Handler.enrich_db = "" if a.no_enrich else os.path.join(os.path.dirname(os.path.abspath(a.db)), "enrich.db")
     Handler.station = a.station
     try:
         lat, lon = (float(x) for x in a.where.split(","))

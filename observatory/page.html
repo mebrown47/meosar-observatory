@@ -55,6 +55,13 @@
   .ctx-links{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}
   .ctx-links a{font-size:11.5px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--accent);background:var(--panel);text-decoration:none}
   .ctx-links a:hover{border-color:var(--accent);background:#14273b;text-decoration:none}
+  .enr-wrap{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--line)}
+  .enr-photo img{width:170px;height:auto;border-radius:6px;border:1px solid var(--line);display:block}
+  .enr-photo small{display:block;font-size:10.5px;color:var(--dim);margin-top:2px}
+  .enr-info{flex:1;min-width:220px;display:flex;flex-direction:column;gap:4px}
+  .enr-raw{font-size:11px;color:var(--dim);word-break:break-word}
+  .btn-enr{font-size:11.5px;padding:2px 10px;border-radius:999px;border:1px solid var(--accent);color:var(--fg);background:#14273b;cursor:pointer}
+  .btn-enr:hover{background:#1b3552} .btn-enr:disabled{opacity:.55;cursor:wait}
   footer{color:var(--dim);font-size:12px;padding:6px 22px 22px;max-width:1500px;margin:0 auto}
   svg text{fill:var(--dim);font-size:10px}
   .pill.alert{color:#fff;background:var(--bad);border-color:var(--bad)}
@@ -121,6 +128,7 @@
 <script>
 const STATION = "__STATION__";
 const HAS_LEOSAR = "__HAS_LEOSAR__" === "1";
+const HAS_ENRICH = "__ENRICH__" === "1";
 if (HAS_LEOSAR) { document.getElementById("nav-leosar").style.display = ""; document.getElementById("nav-meosar").textContent = "MEOSAR"; }
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -327,7 +335,48 @@ function sgb() {
   $("sgb").querySelectorAll("tr.click").forEach(r => r.onclick = () => detail(r.dataset.id));
 }
 
-function renderContext(C) {
+function enrichParams(C, lat, lon) {
+  const q = new URLSearchParams();
+  if (C?.icao24) q.set("icao24", C.icao24);
+  if (C?.tail) q.set("tail", C.tail);
+  if (C?.airport?.code) q.set("apt", C.airport.code);
+  if (lat != null && lon != null) { q.set("lat", String(lat)); q.set("lon", String(lon)); }
+  return q;
+}
+
+function renderEnrichResult(R) {
+  if (!R || R.disabled) return "";
+  const parts = [];
+  if (R.aircraft) {
+    const a = R.aircraft;
+    if (a.found) {
+      const desc = [a.manufacturer, a.model, a.icao_type ? `(${a.icao_type})` : ""].filter(Boolean).join(" ");
+      parts.push(`<div><b>Airframe:</b> ${esc(desc)}${a.registration ? ` · <span class="mono">${esc(a.registration)}</span>` : ""} <span class="dim">(${esc(a.source)}${a.cached ? ", cached" : ""})</span></div>`);
+    } else {
+      parts.push(`<div class="dim">Airframe: not listed in hexdb.io</div>`);
+    }
+  }
+  if (R.metar) {
+    const m = R.metar;
+    if (m.found) {
+      const catCls = m.flt_cat === "VFR" ? "ok" : m.flt_cat === "MVFR" ? "acc" : (m.flt_cat === "IFR" || m.flt_cat === "LIFR") ? "bad" : "dim";
+      const wind = m.wspd_kt === 0 ? "calm" : (m.wspd_kt != null ? `${m.wdir ?? "VRB"}° @ ${m.wspd_kt}${m.wgst_kt ? `G${m.wgst_kt}` : ""} kt` : "");
+      const bits = [m.temp_c != null ? `${m.temp_c}°C` : "", wind, m.visib ? `vis ${m.visib} SM` : "", m.cover].filter(Boolean).join(" · ");
+      parts.push(`<div><b>Weather:</b> ${m.flt_cat ? `<span class="pill ${catCls}">${esc(m.flt_cat)}</span> ` : ""}<span class="mono">${esc(m.station)}</span>${m.km != null ? ` (${m.km} km)` : ""} · ${esc(bits)} <span class="dim">${m.cached ? "(cached)" : ""}</span></div>` +
+        (m.raw ? `<div class="mono enr-raw">${esc(m.raw)}</div>` : ""));
+    } else {
+      parts.push(`<div class="dim">Weather: no recent METAR nearby</div>`);
+    }
+  }
+  if (R.rate_limited) parts.push(`<div class="dim">Lookup rate limit reached — try again in a minute.</div>`);
+  if (!parts.length) return "";
+  const ph = R.photo && R.photo.found
+    ? `<div class="enr-photo"><a href="${esc(R.photo.link)}" target="_blank" rel="noopener"><img src="${esc(R.photo.thumb)}" alt="Aircraft photo" loading="lazy"></a><small>Photo: ${esc(R.photo.photographer || "Planespotters")}</small></div>`
+    : "";
+  return `<div class="enr-wrap">${ph}<div class="enr-info">${parts.join("")}</div></div>`;
+}
+
+function renderContext(C, lat, lon) {
   if (!C) return "";
   const badges = [];
   if (C.tail) badges.push(`<span class="pill acc">Tail ${esc(C.tail)}${C.tail_source === "icao24" ? " (FAA)" : ""}</span>`);
@@ -346,13 +395,18 @@ function renderContext(C) {
     if (F.eb_trend) fp.push(`Eb/N0 ${esc(F.eb_trend)} (${F.eb_delta >= 0 ? "+" : ""}${F.eb_delta} dB)`);
     if (F.motion) fp.push(F.motion.state === "stationary" ? `stationary` : `moving ${F.motion.kt} kt (${F.motion.kmh} km/h over ${F.motion.dist_km} km)`);
   }
+  const hasAir = !!(C.icao24 || C.tail), hasWx = !!(C.airport || (lat != null && lon != null));
+  const enrBtn = (HAS_ENRICH && (hasAir || hasWx))
+    ? `<button type="button" class="btn-enr" id="enrBtn">${hasAir && hasWx ? "Look up airframe & weather" : hasAir ? "Look up airframe" : "Look up METAR weather"}</button>`
+    : "";
   const links = (C.links || []).map(l => `<a href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join("");
-  if (!badges.length && !loc.length && !fp.length && !links) return "";
+  if (!badges.length && !loc.length && !fp.length && !links && !enrBtn) return "";
   return `<div class="ctx-box">` +
     (badges.length ? `<div class="ctx-row">${badges.join("")}</div>` : "") +
     (loc.length ? `<div>${loc.join(" · ")}</div>` : "") +
     (fp.length ? `<div class="dim">Signal forensics: ${fp.join(" · ")}</div>` : "") +
-    (links ? `<div class="ctx-links">${links}</div>` : "") + `</div>`;
+    `<div id="enrOut"></div>` +
+    (links || enrBtn ? `<div class="ctx-links">${enrBtn}${links}</div>` : "") + `</div>`;
 }
 
 async function detail(id) {
@@ -360,8 +414,10 @@ async function detail(id) {
   sel = id; alerts(); beacons(); sgb();
   const d = await (await fetch("api/beacon?id=" + encodeURIComponent(id), {cache: "no-store"})).json();
   const L = d.latest || {};
+  const clat = L.lat != null ? L.lat : (d.est ? d.est.lat : null);
+  const clon = L.lon != null ? L.lon : (d.est ? d.est.lon : null);
   let h = `<h2><span>Beacon <span class="mono">${esc(id)}</span> <span class="hint">${d.bursts.length}${d.bursts.length >= 1000 ? "+" : ""} bursts, all time · ${d.frames || 0} distinct frame${d.frames === 1 ? "" : "s"}</span></span><span class="chip" id="close">close</span></h2>`;
-  h += renderContext(d.context);
+  h += renderContext(d.context, clat, clon);
   h += `<div class="dim">Latest frame <span class="mono">${esc(L.hex || "")}</span></div>` +
     (L.fields && L.fields.length ? `<div class="mono fields">${L.fields.map(esc).join("\n")}</div>` : `<div>${esc(L.protocol || "")}</div>`) +
     (L.lat != null ? `<div style="margin:4px 0 8px">${pos(L)} · <a href="globe?beacon=${encodeURIComponent(id)}">on the globe, with the satellites that relayed it</a></div>` : "");
@@ -381,6 +437,24 @@ async function detail(id) {
   $("detail").innerHTML = h;
   $("detail").style.display = "";
   $("close").onclick = () => detail(id);
+  const enrBtn = $("enrBtn"), enrOut = $("enrOut");
+  if (enrBtn && enrOut) {
+    const q = enrichParams(d.context, clat, clon);
+    const runEnr = async (cacheOnly) => {
+      if (!cacheOnly) { enrBtn.disabled = true; enrBtn.textContent = "Looking up…"; }
+      try {
+        const u = "api/enrich?" + q.toString() + (cacheOnly ? "&cache_only=1" : "");
+        const r = await (await fetch(u, {cache: "no-store"})).json();
+        const html = renderEnrichResult(r);
+        if (html) enrOut.innerHTML = html;
+        if (!cacheOnly) enrBtn.style.display = "none";
+      } catch (e) {
+        if (!cacheOnly) { enrBtn.disabled = false; enrBtn.textContent = "Lookup failed — retry"; }
+      }
+    };
+    enrBtn.onclick = () => runEnr(false);
+    runEnr(true);
+  }
   $("detail").scrollIntoView({behavior: "smooth", block: "nearest"});
 }
 
