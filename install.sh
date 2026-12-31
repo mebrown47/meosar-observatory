@@ -350,6 +350,10 @@ else
     def_ldir="$DATA_DIR/leosar-archive"
     [ -d /var/lib/leosar-rx/archive ] && def_ldir=/var/lib/leosar-rx/archive
     leo_dir="$(ask "LEOSAR archive directory" "${CUR_LEO_DIR:-$def_ldir}")"
+    case "$leo_dir" in
+      /*) ;;
+      *) warn "'$leo_dir' is not an absolute directory path: using $def_ldir"; leo_dir="$def_ldir";;
+    esac
     [ -n "$leo_dir" ] && RX_ARGS+=" --leosar-archive $leo_dir"
   fi
   feeds="$(ask "Feed records over UDP: HOST:PORT destinations, space-separated (none for none)" "${CUR_UDP:-none}")"
@@ -478,8 +482,9 @@ info "Installing program files to $PREFIX"
 STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/bin" "$STAGE/observatory"
 cp "$BIN" "$BUILD_DIR/dec406_hex" "$STAGE/bin/"
-cp "$REPO_ROOT"/observatory/{rollup.py,satattr.py,skycov.py,geoloc.py,stationfit.py,leosat.py,leosar_rollup.py,leosar_api.py,server.py,page.html,leosar.html,globe.html,coverage.html} "$STAGE/observatory/"
+cp "$REPO_ROOT"/observatory/{rollup.py,satattr.py,skycov.py,geoloc.py,stationfit.py,context.py,leosat.py,leosar_rollup.py,leosar_api.py,server.py,page.html,leosar.html,globe.html,coverage.html} "$STAGE/observatory/"
 cp -r "$REPO_ROOT"/observatory/static "$STAGE/observatory/"   # the globe's script and vendored assets
+[ -d "$REPO_ROOT/observatory/data" ] && cp -r "$REPO_ROOT"/observatory/data "$STAGE/observatory/"   # offline TAC & airport tables
 cat > "$STAGE/bin/meosar-tidy" <<'EOF'
 #!/bin/sh
 # Compress archive files older than a day; delete those older than KEEP_DAYS (0 = never).

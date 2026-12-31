@@ -11,6 +11,8 @@ import os
 import sqlite3
 import time
 
+import context
+
 
 def connect_ro(path):
     return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
@@ -158,7 +160,7 @@ def build_pass_detail(db_path, pid):
         con.close()
 
 
-def build_beacon_detail(db_path, bid):
+def build_beacon_detail(db_path, bid, where=None):
     con = connect_ro(db_path)
     try:
         rows = con.execute("""SELECT p.t_rx, p.t_burst, p.sat, p.sarp, p.hex, p.realtime, p.latest,
@@ -194,7 +196,14 @@ def build_beacon_detail(db_path, bid):
             "pe_dbm": r[8], "sno_dbhz": r[9], "bch1_flips": r[10], "bch2_flips": r[11],
             "dl_cn0": r[12], "dl_ebn0": r[13], "pass_id": r[14],
         } for r in rows]
-        return {"bid": bid, "hex": hexs, "frame": frame, "geolocs": geos, "bursts": bursts}
+        lat = frame.get("lat") if frame.get("lat") is not None else (geos[0]["lat"] if geos else None)
+        lon = frame.get("lon") if frame.get("lon") is not None else (geos[0]["lon"] if geos else None)
+        ctx = context.build_context(
+            fields=frame.get("fields"), ident=frame.get("ident") or "",
+            btype=frame.get("btype") or "", country=frame.get("country"),
+            hexs=hexs, lat=lat, lon=lon, where=where, bursts=bursts,
+        )
+        return {"bid": bid, "hex": hexs, "frame": frame, "geolocs": geos, "bursts": bursts, "context": ctx}
     finally:
         con.close()
 
@@ -349,6 +358,14 @@ def merge_into_map(meo_map, leosar_db, hours):
                     it["est"] = est
                 if b["last_rx"] and (it.get("last") is None or b["last_rx"] > it["last"]):
                     it["last"] = b["last_rx"]
+                clat = it.get("lat") if it.get("lat") is not None else (it["est"]["lat"] if it.get("est") else None)
+                clon = it.get("lon") if it.get("lon") is not None else (it["est"]["lon"] if it.get("est") else None)
+                it["ctx"] = context.build_context(
+                    fields=it.get("fields"), ident=it.get("ident") or "",
+                    btype=it.get("btype") or "", country=it.get("country"),
+                    tac=it.get("tac"), hexs=it.get("hex") or "",
+                    lat=clat, lon=clon, where=meo_map.get("station"),
+                )
             else:
                 btype = "orbitography" if b["orbitography"] else (b["btype"] or "other")
                 is_sys = b["orbitography"] or btype in ("orbitography", "test")
@@ -359,6 +376,13 @@ def merge_into_map(meo_map, leosar_db, hours):
                     cls = "alert"
                 else:
                     cls = "brief"
+                clat = b["lat"] if b["lat"] is not None else (est["lat"] if est else None)
+                clon = b["lon"] if b["lon"] is not None else (est["lon"] if est else None)
+                ctx = context.build_context(
+                    fields=b["fields"], ident=b["ident"] or "",
+                    btype=btype, country=b["country"], hexs=b["hex"] or "",
+                    lat=clat, lon=clon, where=meo_map.get("station"),
+                )
                 items.append({
                     "id": bid, "gen": 1, "btype": btype,
                     "ident": b["ident"] or b["protocol"],
@@ -369,7 +393,7 @@ def merge_into_map(meo_map, leosar_db, hours):
                     "tac": None, "serial": None,
                     "lat": b["lat"], "lon": b["lon"],
                     "track": [], "relay": None, "est": est, "cls": cls,
-                    "src": ["leosar"], "leosar": leo_info,
+                    "src": ["leosar"], "leosar": leo_info, "ctx": ctx,
                 })
 
         tracks = []

@@ -321,7 +321,7 @@ function list() {
   if (!D) return;
   const q = $("q").value.trim().toLowerCase();
   const L = D.items.filter(b => typeOn(b) && (opts.nopos || b.lat != null || b.cls === "alert") &&
-    (!q || [b.id, b.hex, b.btype, b.ident, b.country_name, String(b.country), b.tac, b.serial].join(" ").toLowerCase().includes(q)));
+    (!q || [b.id, b.hex, b.btype, b.ident, b.country_name, String(b.country), b.tac, b.serial, b.ctx?.tail, b.ctx?.icao24, b.ctx?.mmsi, b.ctx?.tac_info?.model, b.ctx?.airport?.code].join(" ").toLowerCase().includes(q)));
   // Grouped: alerts (transmitting now first), brief, then self-tests and system beacons, folded.
   const SECTIONS = [["alert", "Alerts", b => b.cls === "alert"], ["brief", "Brief distress-mode transmissions", b => b.cls === "brief"],
     ["quiet", "Self-tests & system", b => quiet(b)]];
@@ -424,18 +424,25 @@ function detail() {
         (b.est.alt_lat != null ? ` · alt ${fmtPos(b.est.alt_lat, b.est.alt_lon)}` : "") : "") +
       (b.est.truth_km != null ? ` · ${kmFmt(b.est.truth_km)} km from its own position` +
         (!b.estimated && coarse(b.lat, b.lon) ? " (a coarse one, to 0.5°)" : "") : "")) : "";
+  const C = b.ctx || {};
   const rows = [
     ...(D.has_leosar ? [["Source", srcTxt]] : []),
     ["Type", KIND[b.btype] || b.btype || ""], ["Status", CLS_TEXT[b.cls] + (b.cls === "alert" ? (live(b) ? " · transmitting now" : ` · last heard ${age(b.last)} ago`) : "")],
+    ...(C.tail || C.icao24 ? [["Airframe", [C.tail ? `${C.tail}${C.tail_source === "icao24" ? " (FAA)" : ""}` : "", C.icao24 ? `ICAO ${C.icao24}` : ""].filter(Boolean).join(" · ")]] : []),
+    ...(C.mmsi ? [["MMSI", C.mmsi]] : []),
+    ...(C.tac_info ? [["Hardware", `TAC ${C.tac_info.tac} · ${C.tac_info.mfr} — ${C.tac_info.model}`]] : []),
     ["Identification", b.ident], ["Country", `${b.country_name || ""} ${b.country ?? ""}`],
     ["Position", b.lat != null ? (b.estimated ? "≈ " : "") + `<a href="https://www.openstreetmap.org/?mlat=${b.lat}&mlon=${b.lon}#map=9/${b.lat}/${b.lon}" target="_blank" rel="noopener">${fmtPos(b.lat, b.lon)}</a>` +
       (b.estimated ? ` ±${kmFmt(b.est.r95)} km` : "") + (b.track.length > 1 ? ` · ${b.track.length} positions` : "") : "none in its frames"],
+    ...(C.airport ? [["Nearest airport", `${C.airport.km} km ${C.airport.cardinal} of ${C.airport.name} (${C.airport.code})`]] : []),
+    ...(C.from_station ? [["From station", `${C.from_station.km} km ${C.from_station.cardinal}`]] : []),
     ...(b.est ? [["Estimated", estText]] : []),
     ...(hasMeo ? [["MEOSAR", `${b.bursts} bursts · best Eb/N0 ${f1(b.ebn0)} dB · up to ${b.relays} satellites`]] : []),
     ...(b.leosar ? [["LEOSAR", `${b.leosar.bursts} msgs (RT ${b.leosar.rt} / PB ${b.leosar.pb}) · ${b.leosar.sat}${b.leosar.pe_dbm != null ? ` · Pe ${b.leosar.pe_dbm} dBm` : ""}`]] : []),
     ["First heard", ts(b.first)], ["Last heard", `${ts(b.last)} (${age(b.last)} ago)`],
     ...(rel ? [["Relayed by", rel]] : []),
   ];
+  const extLinks = (C.links || []).map(l => `<a class="chip" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join("");
   $("sel").innerHTML = `<h2><i style="display:inline-block;width:10px;height:10px;border-radius:${b.gen === 2 ? "1px" : "50%"};background:${colorOf(b)}"></i>` +
     `<span style="font-family:ui-monospace,monospace">${esc(nameOf(b))}</span><button type="button" class="x" id="selx" title="Close">×</button></h2>` +
     `<dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${k === "Position" ? v : esc(v)}</dd>`).join("")}</dl>` +
@@ -443,7 +450,8 @@ function detail() {
     `<div class="acts">${b.lat != null ? '<button type="button" class="chip" id="selc">Center on globe</button>' : ""}` +
     (b.track.length > 1 ? '<button type="button" class="chip" id="selt">Fit track</button>' : "") +
     (hasMeo ? `<a class="chip" href="./?beacon=${encodeURIComponent(b.id)}">MEOSAR bursts</a>` : "") +
-    (hasLeo ? `<a class="chip" href="leosar?beacon=${encodeURIComponent(b.id)}">LEOSAR detail</a>` : "") + `</div>`;
+    (hasLeo ? `<a class="chip" href="leosar?beacon=${encodeURIComponent(b.id)}">LEOSAR detail</a>` : "") +
+    extLinks + `</div>`;
   $("selx").onclick = () => select(null);
   if ($("selc")) $("selc").onclick = () => globe.flyTo(b.lat, b.lon, Math.min(globe.view.dist, 1.6));
   if ($("selt")) $("selt").onclick = () => globe.fit(b.track.map(p => ({lat: p[1], lon: p[2]})));

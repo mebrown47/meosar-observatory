@@ -31,6 +31,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import context
 import leosar_api
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -200,8 +201,12 @@ def build_overview(db, hours, where=None):
             if not single and n < 2:
                 continue
             fi = frame_info(con, hexs)
+            ids = context.extract_ids(fields=fi.get("fields"), ident=fi.get("ident") or "",
+                                      btype=fi.get("btype") or "", country=fi.get("country"), hexs=hexs)
             beacons.append({"id": bid, "hex": hexs, "bursts": n, "ebn0": eb, "relays": rel, "first": first,
                             "last": last, "selftest": st > 0.8 * n, "combined_only": co, **fi,
+                            "tail": ids["tail"], "icao24": ids["icao24"], "mmsi": ids["mmsi"],
+                            "tac_info": ids["tac_info"],
                             "cls": classify(fi.get("btype"), n, st, nspan)})
         est = estimates(con)
         for b in beacons:
@@ -218,8 +223,12 @@ def build_overview(db, hours, where=None):
             if not single and n < 2:
                 continue
             fi = frame_info(con, hexs)
+            ids = context.extract_ids(fields=fi.get("fields"), ident=fi.get("ident") or "",
+                                      btype=fi.get("btype") or "", country=country, tac=tac, hexs=hexs)
             sgb.append({"id": bid, "hex": hexs, "bursts": n, "ebn0": eb, "relays": rel, "first": first, "last": last,
                         "test": bool(test), "combined_only": co, "tac": tac, "serial": serial, **fi,
+                        "tail": ids["tail"], "icao24": ids["icao24"], "mmsi": ids["mmsi"],
+                        "tac_info": ids["tac_info"],
                         "country": country, "est": est.get(bid), "cls": classify(None, n, 0, last - first, bool(test))})
         sgb.sort(key=lambda b: -b["last"])
 
@@ -281,7 +290,7 @@ def build_overview(db, hours, where=None):
         con.close()
 
 
-def build_beacon(db, bid):
+def build_beacon(db, bid, where=None):
     con = connect_ro(db)
     try:
         if "-" in (bid or ""):
@@ -325,8 +334,19 @@ def build_beacon(db, bid):
         # The latest frame's fields; a beacon that updates its position (or an orbitography
         # beacon's time) changes its frame, and the bursts carry each frame's position.
         nframes = len({b["hex"] for b in bursts})
-        return {"id": bid, "bursts": bursts, "latest": {"hex": bursts[0]["hex"], **frame_info(con, bursts[0]["hex"])},
-                "frames": nframes, "est": estimates(con, bid).get(bid)}
+        latest = {"hex": bursts[0]["hex"], **frame_info(con, bursts[0]["hex"])}
+        est = estimates(con, bid).get(bid)
+        lat = latest.get("lat") if latest.get("lat") is not None else (est["lat"] if est else None)
+        lon = latest.get("lon") if latest.get("lon") is not None else (est["lon"] if est else None)
+        tac_val = int(bid.split("-")[0]) if ("-" in (bid or "") and bid.split("-")[0].isdigit()) else None
+        ctx = context.build_context(
+            fields=latest.get("fields"), ident=latest.get("ident") or "",
+            btype=latest.get("btype") or "", country=latest.get("country"),
+            tac=tac_val, hexs=bursts[0]["hex"],
+            lat=lat, lon=lon, where=where, bursts=bursts,
+        )
+        return {"id": bid, "bursts": bursts, "latest": latest,
+                "frames": nframes, "est": est, "context": ctx}
     finally:
         con.close()
 
@@ -368,14 +388,27 @@ def build_map(db, hours, where):
     for gen, lst in ((1, ov["beacons"]), (2, ov["sgb"])):
         for b in lst:
             tr = tracks.get(b["id"], [])
-            items.append({"id": b["id"], "gen": gen, "btype": "test" if gen == 2 and b.get("test") else b.get("btype"),
+            lat = tr[-1][1] if tr else None
+            lon = tr[-1][2] if tr else None
+            est = b.get("est")
+            clat = lat if lat is not None else (est["lat"] if est else None)
+            clon = lon if lon is not None else (est["lon"] if est else None)
+            btype = "test" if gen == 2 and b.get("test") else b.get("btype")
+            ctx = context.build_context(
+                fields=b.get("fields"), ident=b.get("ident") or "",
+                btype=btype or "", country=b.get("country"),
+                tac=b.get("tac"), hexs=b.get("hex") or "",
+                lat=clat, lon=clon, where=where,
+            )
+            items.append({"id": b["id"], "gen": gen, "btype": btype,
                           "ident": b.get("ident") or b.get("protocol"), "country": b.get("country"),
                           "country_name": b.get("country_name"), "bursts": b["bursts"], "ebn0": b["ebn0"],
                           "relays": b["relays"], "first": b["first"], "last": b["last"], "selftest": b.get("selftest"),
                           "fields": b.get("fields", []), "hex": b.get("hex"),
                           "tac": b.get("tac"), "serial": b.get("serial"),
-                          "lat": tr[-1][1] if tr else None, "lon": tr[-1][2] if tr else None,
-                          "track": tr[-500:], "relay": relay.get(b["id"]), "est": b.get("est"), "cls": b["cls"]})
+                          "lat": lat, "lon": lon,
+                          "track": tr[-500:], "relay": relay.get(b["id"]), "est": est, "cls": b["cls"],
+                          "ctx": ctx})
     items.sort(key=lambda b: -b["last"])
     return {"generated": ov["generated"], "newest": ov["newest"], "hours": ov["hours"], "items": items,
             "station": where, "rx": ov["rx"], "last_rollup": ov["last_rollup"], "satellites": sats,
@@ -541,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/overview":
             self._json(build_overview, self.db_path, arg("hours"), self.where)
         elif u.path == "/api/beacon":
-            self._json(build_beacon, self.db_path, arg("id"))
+            self._json(build_beacon, self.db_path, arg("id"), self.where)
         elif u.path == "/api/leosar/overview":
             if not self.leosar_db:
                 self._send(404, json.dumps({"error": "leosar not configured"}), "application/json")
@@ -556,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.leosar_db:
                 self._send(404, json.dumps({"error": "leosar not configured"}), "application/json")
             else:
-                self._json(leosar_api.build_beacon_detail, self.leosar_db, arg("id"))
+                self._json(leosar_api.build_beacon_detail, self.leosar_db, arg("id"), self.where)
         elif u.path == "/api/leosar/coverage":
             if not self.leosar_db:
                 self._send(404, json.dumps({"error": "leosar not configured"}), "application/json")
