@@ -534,12 +534,11 @@ ok "data in $DATA_DIR"
 # ports, and the services would fail to start.
 info "Checking for hand-started copies"
 STOP_PIDS=(); FOUND=0
-# (8897 was the old local-only view.)
-for port in "$OBS_PORT" 8897; do
+for port in "$OBS_PORT"; do
   while read -r pid args; do
     [ -n "${pid:-}" ] || continue
     FOUND=1
-    if [[ "$args" == *server.py* ]] && yes_no "Port $port is held by PID $pid ($args) — stop it" y; then
+    if [[ "$args" == *meosar*server.py* ]] && yes_no "Port $port is held by PID $pid ($args) — stop it" y; then
       STOP_PIDS+=("$pid")
     else
       warn "port $port is held by PID $pid ($args)"
